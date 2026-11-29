@@ -4,9 +4,11 @@ All notable changes to the Codexray Node Agent are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.6.0] — 2026-11-29
 
-DogStatsD series are stored with the right temporality, and template-style tags are cleaned (DASH-001, DASH-004).
+DogStatsD counters, timers and histograms are stored as Delta, so `increase` and `rate` read the right values, and template-style tags such as `{env}:{prod}` are cleaned (DASH-001, DASH-004, PR #61).
+
+**Tag handling changes, check before upgrading:** client tags `le` and `quantile` are now dropped on every metric type, and tag keys lose leading and trailing underscores (`_env_` becomes `env`). Series that differed only by such a tag will merge, and a line sending both `env` and `_env_` is rejected. See Changed below.
 
 ### Fixed
 - **Counters, timers, histograms and distributions are sent as Delta.** Each flush window is a fresh per-window value; the collector used to read the `_count`/`_bucket`/`_sum` suffixes as Cumulative. Every such series now carries `__codexray_temporality__=Delta`, `__codexray_metric_type__` (`Sum` or `Histogram`), `__codexray_is_monotonic__=true` and `__codexray_start_unix_milli__` (the window start). Counters stay monotonic even after a negative increment: each window is still an additive total, and the query service reads a non-monotonic Sum as a gauge.
