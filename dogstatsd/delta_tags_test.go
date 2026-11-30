@@ -50,12 +50,16 @@ func TestAggregatorMarksWindowedSeriesAsDelta(t *testing.T) {
 
 func TestParseTagsBracesAndEmptyValues(t *testing.T) {
 	for raw, want := range map[string]map[string]string{
-		// Template braces: one balanced outer pair only.
-		"{env}:{prod}":      {"env": "prod"},
-		`j:{"a":1}`:         {"j": `"a":1`},
-		"v:a{b}":            {"v": "a{b}"},
-		"v:{a}}":            {"v": "a}"},
-		"region:us-east-1}": {"region": "us-east-1}"},
+		// Template braces: one balanced outer pair, then a stray edge brace
+		// with no partner. Braces with a partner stay.
+		"{env}:{prod}":                {"env": "prod"},
+		`j:{"a":1}`:                   {"j": `"a":1`},
+		"v:a{b}":                      {"v": "a{b}"},
+		"v:{a}}":                      {"v": "a"},
+		"region:us-east-1}":           {"region": "us-east-1"},
+		"_source:EPA_DVT},region:us}": {"source": "EPA_DVT", "region": "us"},
+		"{env:{prod":                  {"env": "prod"},
+		"k:a{b}}":                     {"k": "a{b}}"},
 		// Empty value means true, as before this change; a bare key too.
 		"key:,blank:{},flag": {"key": "true", "blank": "true", "flag": "true"},
 		"9zone:x":            {"_9zone": "x"},

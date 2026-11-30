@@ -4,9 +4,17 @@ All notable changes to the Codexray Node Agent are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.1] — 2026-11-30
+
+A stray closing or opening template brace is now stripped from StatsD tags (DASH-017).
+
+### Fixed
+- **A brace with no partner is stripped from the edge of a tag key or value.** `_source:EPA_DVT},region:us}` now gives `source=EPA_DVT` and `region=us`; 1.6.0 kept the `}`. A brace that has a partner in the text stays, so `a{b}` and `{"a":1}` keep their inner braces.
+- 1.6.0's entry named DASH-004; its tag cleanup is DASH-017.
+
 ## [1.6.0] — 2026-11-29
 
-DogStatsD counters, timers and histograms are stored as Delta, so `increase` and `rate` read the right values, and template-style tags such as `{env}:{prod}` are cleaned (DASH-001, DASH-004, PR #61).
+DogStatsD counters, timers and histograms are stored as Delta, so `increase` and `rate` read the right values, and template-style tags such as `{env}:{prod}` are cleaned (DASH-001, DASH-017, PR #61).
 
 **Tag handling changes, check before upgrading:** client tags `le` and `quantile` are now dropped on every metric type, and tag keys lose leading and trailing underscores (`_env_` becomes `env`). Series that differed only by such a tag will merge, and a line sending both `env` and `_env_` is rejected. See Changed below.
 
