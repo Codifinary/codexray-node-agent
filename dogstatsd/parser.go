@@ -141,13 +141,21 @@ func parseTags(raw string) (map[string]string, error) {
 	return tags, nil
 }
 
-// stripTagBraces removes one pair of template braces, only when the text both
-// starts with "{" and ends with "}". Values such as {"a":1} or a{b} keep theirs
-// apart from that one outer pair.
+// stripTagBraces removes template braces left by clients: one outer pair when
+// the text both starts with "{" and ends with "}", then a stray "{" at the
+// start or "}" at the end that has no partner anywhere in the text
+// ("EPA_DVT}" becomes "EPA_DVT"). A brace with a partner stays, so values such
+// as a{b} and {"a":1} keep their inner braces.
 func stripTagBraces(s string) string {
 	s = strings.TrimSpace(s)
 	if len(s) >= 2 && s[0] == '{' && s[len(s)-1] == '}' {
 		s = strings.TrimSpace(s[1 : len(s)-1])
+	}
+	if strings.HasSuffix(s, "}") && !strings.Contains(s, "{") {
+		s = strings.TrimSpace(s[:len(s)-1])
+	}
+	if strings.HasPrefix(s, "{") && !strings.Contains(s, "}") {
+		s = strings.TrimSpace(s[1:])
 	}
 	return s
 }
