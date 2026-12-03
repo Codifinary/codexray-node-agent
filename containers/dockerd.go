@@ -67,6 +67,9 @@ func DockerdInspect(containerID string) (*ContainerMetadata, error) {
 		res.env = dockerEnv(c.Config.Env)
 	}
 	res.otelServiceName, res.otelServiceVersion = common.OtelServiceFromEnv(res.env)
+	// Only the service name and version are used: the rest of the resource attributes is not kept.
+	delete(res.env, common.OtelServiceNameEnv)
+	delete(res.env, common.OtelResourceAttributesEnv)
 	for _, m := range c.Mounts {
 		res.volumes[m.Destination] = common.ParseKubernetesVolumeSource(m.Source)
 	}
@@ -147,7 +150,8 @@ func dockerPublishedListens(ports map[dockerclient.Port][]dockerclient.PortBindi
 }
 
 // dockerEnvKeys are the env keys the agent reads: the Nomad ids calcId builds a container id
-// from, and the OpenTelemetry service identity. The rest of the env is not kept.
+// from, and the OpenTelemetry service identity, which DockerdInspect parses and then drops.
+// The rest of the env is not kept.
 var dockerEnvKeys = map[string]bool{
 	"NOMAD_ALLOC_ID": true, "NOMAD_GROUP_NAME": true, "NOMAD_JOB_NAME": true, "NOMAD_NAMESPACE": true, "NOMAD_TASK_NAME": true,
 	common.OtelServiceNameEnv: true, common.OtelResourceAttributesEnv: true,

@@ -45,10 +45,8 @@ func TestDockerdInspectVersionData(t *testing.T) {
 	assert.Equal(t, "shop", md.otelServiceName)
 	assert.Equal(t, "1.2.3", md.otelServiceVersion)
 	assert.Equal(t, "/var/log/x.log", md.logPath)
-	assert.Equal(t, map[string]string{
-		"OTEL_SERVICE_NAME": "shop", "OTEL_RESOURCE_ATTRIBUTES": "service.version=1.2.3,deployment.environment=lab",
-		"NOMAD_JOB_NAME": "j",
-	}, md.env, "only the keys the agent reads are kept")
+	assert.Equal(t, map[string]string{"NOMAD_JOB_NAME": "j"}, md.env,
+		"only the Nomad keys are kept: the OTEL ones are parsed into the service name and version, then dropped")
 }
 
 func TestDockerdInspectWithoutConfigOrHostConfig(t *testing.T) {
