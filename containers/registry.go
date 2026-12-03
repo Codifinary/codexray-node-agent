@@ -61,8 +61,9 @@ type Registry struct {
 	// listen event can arrive after its process has already exited.
 	exitedPids         map[uint32]exitedPid
 	exitedPidsPrunedAt time.Time
-	// recentStarts is when each container last registered a process: a listen whose process
-	// exited unseen was most likely handed to a process one of them just started.
+	// recentStarts is when each container last registered a process, within recentStartWindow:
+	// a listen whose process exited unseen was most likely handed to a process one of them just
+	// started. It is pruned on every gc tick and when a container is removed.
 	recentStarts map[*Container]time.Time
 	ip2fqdn      map[netaddr.IP]*common.Domain
 	ip2fqdnLock  sync.RWMutex
@@ -194,6 +195,7 @@ func (r *Registry) handleEvents(ch <-chan ebpftracer.Event) {
 				}
 			}
 			r.containersByPidIgnored = map[uint32]*time.Time{}
+			r.pruneRecentStarts(now)
 			activeIPs := map[netaddr.IP]struct{}{}
 			for id, c := range r.containersById {
 				for dst := range c.lastConnectionAttempts {
@@ -217,6 +219,7 @@ func (r *Registry) handleEvents(ch <-chan ebpftracer.Event) {
 					klog.Warningln("failed to unregister container:", id)
 				}
 				delete(r.containersById, id)
+				delete(r.recentStarts, c)
 				c.Close()
 			}
 			r.ip2fqdnLock.Lock()
@@ -347,23 +350,32 @@ func (r *Registry) rememberExitedPid(pid uint32, c *Container, now time.Time) {
 	r.exitedPidsPrunedAt = now
 }
 
+// recentStartWindow is how recently a container must have registered a process for an unseen
+// pid's listen to resync it: the socket went to a process started around the listen.
+const recentStartWindow = 10 * time.Second
+
+// pruneRecentStarts forgets the containers that registered no process within recentStartWindow,
+// so the map holds only containers a listen may still be resynced for.
+func (r *Registry) pruneRecentStarts(now time.Time) {
+	for c, at := range r.recentStarts {
+		if now.Sub(at) >= recentStartWindow {
+			delete(r.recentStarts, c)
+		}
+	}
+}
+
 // requestListenResyncsFor asks for a listen resync of the container pid exited from, or else of
-// every container that registered a process within exitedPidTTL; it reports whether it asked any.
+// every container that registered a process within recentStartWindow; it reports whether it asked any.
 func (r *Registry) requestListenResyncsFor(pid uint32, now time.Time) bool {
 	if exited, ok := r.exitedPids[pid]; ok && now.Sub(exited.at) < exitedPidTTL {
 		exited.container.requestListenResync()
 		return true
 	}
-	requested := false
-	for c, at := range r.recentStarts {
-		if now.Sub(at) >= exitedPidTTL {
-			delete(r.recentStarts, c)
-			continue
-		}
+	r.pruneRecentStarts(now)
+	for c := range r.recentStarts {
 		c.requestListenResync()
-		requested = true
 	}
-	return requested
+	return len(r.recentStarts) > 0
 }
 
 // revalidatePidMapping forgets pid's container when the pid now lives in another cgroup: pids

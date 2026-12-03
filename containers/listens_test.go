@@ -172,13 +172,28 @@ func TestLateListenOfAnUnseenProcessResyncsRecentlyStartedContainers(t *testing.
 	recent, idle := newTestContainer(), newTestContainer()
 	recent.listenResyncCh, idle.listenResyncCh = make(chan struct{}, 1), make(chan struct{}, 1)
 	r := &Registry{exitedPids: map[uint32]exitedPid{},
-		recentStarts: map[*Container]time.Time{recent: now.Add(-time.Second), idle: now.Add(-exitedPidTTL)}}
+		recentStarts: map[*Container]time.Time{recent: now.Add(-time.Second), idle: now.Add(-recentStartWindow)}}
 
 	assert.True(t, r.requestListenResyncsFor(4_000_000, now))
 	assert.Len(t, recent.listenResyncCh, 1, "it just started a process: maybe the one the socket went to")
 	assert.Empty(t, idle.listenResyncCh)
 	assert.NotContains(t, r.recentStarts, idle, "stale entries are dropped")
 	assert.False(t, (&Registry{exitedPids: map[uint32]exitedPid{}, recentStarts: map[*Container]time.Time{}}).requestListenResyncsFor(1, now))
+	assert.False(t, (&Registry{exitedPids: map[uint32]exitedPid{},
+		recentStarts: map[*Container]time.Time{idle: now.Add(-recentStartWindow)}}).requestListenResyncsFor(1, now),
+		"only stale entries: nothing to resync")
+}
+
+func TestRecentStartsArePrunedWithoutListens(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	recent, idle := newTestContainer(), newTestContainer()
+	r := &Registry{recentStarts: map[*Container]time.Time{
+		recent: now.Add(-time.Second), idle: now.Add(-recentStartWindow)}}
+	r.pruneRecentStarts(now)
+	_, keptRecent := r.recentStarts[recent]
+	_, keptIdle := r.recentStarts[idle]
+	assert.True(t, keptRecent)
+	assert.False(t, keptIdle, "gc prunes it even when no listen ever asks for a resync")
 }
 
 func TestExitedPidsArePruned(t *testing.T) {
