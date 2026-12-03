@@ -27,7 +27,7 @@ func TestDeadOwnerListenMovesToTheProcessHoldingTheSocket(t *testing.T) {
 	assert.Equal(t, map[netaddr.IPPort]int{addr: 0}, c.getListens(), "an unregistered owner's listen reads as closed")
 
 	rekeys := counterValue(t, agentMetrics.listenAttributions, attributionGCRekey)
-	c.revalidateListens(now, map[netaddr.IPPort]string{addr: "777"}, func() map[string]uint32 {
+	c.revalidateListens(now, map[netaddr.IPPort]string{addr: "777"}, func(map[uint32]time.Time) map[string]uint32 {
 		return map[string]uint32{"777": 200}
 	})
 	assert.Equal(t, map[netaddr.IPPort]int{addr: 1}, c.getListens())
@@ -41,7 +41,7 @@ func TestOwnedListenSkipsTheFdScan(t *testing.T) {
 	c := newTestContainer()
 	c.processes[200] = listenProcess(200, time.Unix(1, 0), "NS(1:2)")
 	c.listens[addr] = map[uint32]*ListenDetails{200: {}}
-	c.revalidateListens(time.Unix(2, 0), map[netaddr.IPPort]string{addr: "777"}, func() map[string]uint32 {
+	c.revalidateListens(time.Unix(2, 0), map[netaddr.IPPort]string{addr: "777"}, func(map[uint32]time.Time) map[string]uint32 {
 		t.Fatal("no fds are read while every listen has a registered owner")
 		return nil
 	})
@@ -54,7 +54,7 @@ func TestVanishedListenClosesThenAgesOut(t *testing.T) {
 	c := newTestContainer()
 	c.processes[200] = listenProcess(200, now.Add(-time.Hour), "NS(1:2)")
 	c.listens[addr] = map[uint32]*ListenDetails{200: {}}
-	noOwners := func() map[string]uint32 { return nil }
+	noOwners := func(map[uint32]time.Time) map[string]uint32 { return nil }
 
 	c.revalidateListens(now, map[netaddr.IPPort]string{}, noOwners)
 	assert.Equal(t, map[netaddr.IPPort]int{addr: 0}, c.getListens(), "closed, still reported for a while")
@@ -75,7 +75,7 @@ func TestOrphanedListenWithoutAHolderIsCounted(t *testing.T) {
 	c.processes[300] = listenProcess(300, time.Unix(1, 0), "NS(1:2)")
 	c.listens[addr] = map[uint32]*ListenDetails{100: {}}
 	before := counterOf(t, agentMetrics.listensUnattributed)
-	c.revalidateListens(time.Unix(2, 0), map[netaddr.IPPort]string{addr: "777"}, func() map[string]uint32 { return nil })
+	c.revalidateListens(time.Unix(2, 0), map[netaddr.IPPort]string{addr: "777"}, func(map[uint32]time.Time) map[string]uint32 { return nil })
 	assert.Equal(t, before+1, counterOf(t, agentMetrics.listensUnattributed))
 	assert.Equal(t, map[netaddr.IPPort]int{addr: 0}, c.getListens(), "no registered process holds it")
 }
@@ -97,11 +97,75 @@ func TestMissingListenIsAddedForItsHolder(t *testing.T) {
 	c.processes[200] = listenProcess(200, time.Unix(1, 0), "NS(1:2)")
 	missing := counterValue(t, agentMetrics.listenAttributions, attributionGCMissing)
 	// other belongs to a process outside the container that shares its network namespace.
-	c.revalidateListens(time.Unix(2, 0), map[netaddr.IPPort]string{addr: "777", other: "888"}, func() map[string]uint32 {
+	c.revalidateListens(time.Unix(2, 0), map[netaddr.IPPort]string{addr: "777", other: "888"}, func(map[uint32]time.Time) map[string]uint32 {
 		return map[string]uint32{"777": 200}
 	})
 	assert.Equal(t, map[netaddr.IPPort]int{addr: 1}, c.getListens())
 	assert.Equal(t, missing+1, counterValue(t, agentMetrics.listenAttributions, attributionGCMissing))
+}
+
+// orphanedListen is a container whose listen on addr has only the open entry of pid 100,
+// which exited unseen, while pid 200 holds its socket "777".
+func orphanedListen(addr netaddr.IPPort) *Container {
+	c := newTestContainer()
+	c.processes[200] = listenProcess(200, time.Unix(1, 0), "NS(1:2)")
+	c.listens[addr] = map[uint32]*ListenDetails{100: {}}
+	return c
+}
+
+func TestListenOwnersFdsAreReadWithoutTheLock(t *testing.T) {
+	addr := netaddr.MustParseIPPort("10.0.0.5:8080")
+	c := orphanedListen(addr)
+	c.revalidateListens(time.Unix(2, 0), map[netaddr.IPPort]string{addr: "777"}, func(startedAt map[uint32]time.Time) map[string]uint32 {
+		require.True(t, c.lock.TryLock(), "Collect and the event loop must not wait on the fd read")
+		c.lock.Unlock()
+		assert.Equal(t, map[uint32]time.Time{200: time.Unix(1, 0)}, startedAt, "the processes registered at the scan")
+		return map[string]uint32{"777": 200}
+	})
+	assert.Contains(t, c.listens[addr], uint32(200))
+}
+
+func TestListenOpenedWhileFdsAreReadIsKept(t *testing.T) {
+	addr := netaddr.MustParseIPPort("10.0.0.5:8080")
+	c := orphanedListen(addr)
+	c.processes[300] = listenProcess(300, time.Unix(1, 0), "NS(1:2)")
+	rekeys := counterValue(t, agentMetrics.listenAttributions, attributionGCRekey)
+	c.revalidateListens(time.Unix(2, 0), map[netaddr.IPPort]string{addr: "777"}, func(map[uint32]time.Time) map[string]uint32 {
+		require.True(t, c.lock.TryLock())
+		c.listens[addr][300] = &ListenDetails{} // its listen event, handled meanwhile
+		c.lock.Unlock()
+		return map[string]uint32{"777": 200}
+	})
+	assert.Contains(t, c.listens[addr], uint32(300))
+	assert.NotContains(t, c.listens[addr], uint32(200), "an owned listen is not re-keyed")
+	assert.Equal(t, rekeys, counterValue(t, agentMetrics.listenAttributions, attributionGCRekey))
+}
+
+func TestHolderThatExitsWhileFdsAreReadGetsNoListen(t *testing.T) {
+	addr := netaddr.MustParseIPPort("10.0.0.5:8080")
+	c := orphanedListen(addr)
+	before := counterOf(t, agentMetrics.listensUnattributed)
+	c.revalidateListens(time.Unix(2, 0), map[netaddr.IPPort]string{addr: "777"}, func(map[uint32]time.Time) map[string]uint32 {
+		require.True(t, c.lock.TryLock())
+		delete(c.processes, 200)
+		c.lock.Unlock()
+		return map[string]uint32{"777": 200}
+	})
+	assert.NotContains(t, c.listens[addr], uint32(200), "an unregistered owner's listen is never reported")
+	assert.Equal(t, before+1, counterOf(t, agentMetrics.listensUnattributed))
+}
+
+func TestContainerClosedWhileFdsAreReadIsLeftAlone(t *testing.T) {
+	addr := netaddr.MustParseIPPort("10.0.0.5:8080")
+	c := orphanedListen(addr)
+	c.done = make(chan struct{})
+	rekeys := counterValue(t, agentMetrics.listenAttributions, attributionGCRekey)
+	c.revalidateListens(time.Unix(2, 0), map[netaddr.IPPort]string{addr: "777"}, func(map[uint32]time.Time) map[string]uint32 {
+		close(c.done)
+		return map[string]uint32{"777": 200}
+	})
+	assert.NotContains(t, c.listens[addr], uint32(200))
+	assert.Equal(t, rekeys, counterValue(t, agentMetrics.listenAttributions, attributionGCRekey))
 }
 
 func TestPickInodeOwnersPrefersTheOldestProcess(t *testing.T) {

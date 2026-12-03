@@ -1289,13 +1289,18 @@ func (c *Container) runLogParser(logPath string) {
 
 func (c *Container) gc(now time.Time) {
 	c.lock.Lock()
-	defer c.lock.Unlock()
-
 	listens, established, complete := c.scanSocketsLocked()
+	var pending pendingListens
 	if complete {
-		c.revalidateListens(now, listens, c.inodeOwnersLocked)
+		pending = c.closeGoneListensLocked(now, listens)
 	}
+	c.gcConnectionsLocked(now, established)
+	c.lock.Unlock()
 
+	c.attributeMissingListens(now, pending, readInodeOwners)
+}
+
+func (c *Container) gcConnectionsLocked(now time.Time, established map[ConnectionKey]struct{}) {
 	establishedDst := map[common.HostPort]struct{}{}
 	for k, conn := range c.activeConnections {
 		pidFd := PidFd{Pid: conn.Pid, Fd: conn.Fd}
@@ -1372,16 +1377,40 @@ func (c *Container) scanSocketsLocked() (map[netaddr.IPPort]string, map[Connecti
 // process keeps open (a forking daemon, a handed-over socket) is reported again within seconds.
 func (c *Container) resyncListens(now time.Time) {
 	c.lock.Lock()
-	defer c.lock.Unlock()
-	if listens, _, complete := c.scanSocketsLocked(); complete {
-		c.revalidateListens(now, listens, c.inodeOwnersLocked)
+	listens, _, complete := c.scanSocketsLocked()
+	var pending pendingListens
+	if complete {
+		pending = c.closeGoneListensLocked(now, listens)
 	}
+	c.lock.Unlock()
+
+	c.attributeMissingListens(now, pending, readInodeOwners)
 }
 
 // revalidateListens reconciles the listens with the kernel's (address -> socket inode): gone
 // ones close, and one with no open entry of a registered process moves to the registered
-// process that holds its socket. owners maps socket inodes to those processes.
-func (c *Container) revalidateListens(now time.Time, actualListens map[netaddr.IPPort]string, owners func() map[string]uint32) {
+// process that holds its socket. owners maps socket inodes to those of the given processes.
+// gc and resyncListens do the same, closing gone listens under the lock of their socket scan.
+func (c *Container) revalidateListens(now time.Time, actualListens map[netaddr.IPPort]string,
+	owners func(startedAt map[uint32]time.Time) map[string]uint32) {
+	c.lock.Lock()
+	pending := c.closeGoneListensLocked(now, actualListens)
+	c.lock.Unlock()
+	c.attributeMissingListens(now, pending, owners)
+}
+
+// pendingListens are the listens a socket scan found that no registered process owns, and
+// the processes registered then, whose fds may hold them.
+type pendingListens struct {
+	missing   map[netaddr.IPPort]string // address -> socket inode
+	startedAt map[uint32]time.Time
+}
+
+// closeGoneListensLocked closes the listens actualListens lacks, ages out long-closed ones and
+// returns the listens it has that no registered process owns. It must run under the same hold
+// of c.lock as the scan that read actualListens: a listen opened after the scan would
+// otherwise be closed.
+func (c *Container) closeGoneListensLocked(now time.Time, actualListens map[netaddr.IPPort]string) pendingListens {
 	for addr, byPid := range c.listens {
 		if _, open := actualListens[addr]; open {
 			continue
@@ -1393,55 +1422,6 @@ func (c *Container) revalidateListens(now time.Time, actualListens map[netaddr.I
 			}
 		}
 	}
-
-	type missingListen struct {
-		inode string
-		// orphaned: the listen has an open entry, but of a process that is not registered.
-		orphaned bool
-	}
-	missingListens := map[netaddr.IPPort]missingListen{}
-	for addr, inode := range actualListens {
-		owned, orphaned := false, false
-		for pid, details := range c.listens[addr] {
-			if !details.ClosedAt.IsZero() {
-				continue
-			}
-			if c.processes[pid] != nil {
-				owned = true
-				break
-			}
-			orphaned = true
-		}
-		if !owned {
-			missingListens[addr] = missingListen{inode: inode, orphaned: orphaned}
-		}
-	}
-
-	if len(missingListens) > 0 {
-		inodeToPid := owners()
-		for addr, missing := range missingListens {
-			pid, found := inodeToPid[missing.inode]
-			if !found {
-				if missing.orphaned {
-					agentMetrics.listensUnattributed.Inc()
-				}
-				continue
-			}
-			for owner := range c.listens[addr] {
-				if c.processes[owner] == nil {
-					delete(c.listens[addr], owner)
-				}
-			}
-			klog.Warningln("missing listen found:", addr, pid)
-			source := attributionGCMissing
-			if missing.orphaned {
-				source = attributionGCRekey
-			}
-			agentMetrics.listenAttributions.WithLabelValues(source).Inc()
-			c.onListenOpen(pid, addr, true)
-		}
-	}
-
 	for addr, pids := range c.listens {
 		for pid, details := range pids {
 			if !details.ClosedAt.IsZero() && now.Sub(details.ClosedAt) > gcInterval {
@@ -1452,20 +1432,94 @@ func (c *Container) revalidateListens(now time.Time, actualListens map[netaddr.I
 			delete(c.listens, addr)
 		}
 	}
+
+	missing := map[netaddr.IPPort]string{}
+	for addr, inode := range actualListens {
+		if owned, _ := c.listenOwnershipLocked(addr); !owned {
+			missing[addr] = inode
+		}
+	}
+	if len(missing) == 0 {
+		return pendingListens{}
+	}
+	startedAt := make(map[uint32]time.Time, len(c.processes))
+	for pid, p := range c.processes {
+		startedAt[pid] = p.StartedAt
+	}
+	return pendingListens{missing: missing, startedAt: startedAt}
 }
 
-// inodeOwnersLocked maps the socket inodes the container's registered processes hold to one of them.
-func (c *Container) inodeOwnersLocked() map[string]uint32 {
+// listenOwnershipLocked reports whether a registered process has an open entry of the listen
+// on addr and, if none has, whether an unregistered one has: the listen is then orphaned.
+func (c *Container) listenOwnershipLocked(addr netaddr.IPPort) (owned, orphaned bool) {
+	for pid, details := range c.listens[addr] {
+		if !details.ClosedAt.IsZero() {
+			continue
+		}
+		if c.processes[pid] != nil {
+			return true, false
+		}
+		orphaned = true
+	}
+	return false, orphaned
+}
+
+// attributeMissingListens gives each pending listen to the registered process holding its
+// socket. owners reads the processes' fds without c.lock: in a container with many fds that
+// takes long, and Collect and the registry's event loop wait on the lock. What changed
+// meanwhile is checked again under it.
+func (c *Container) attributeMissingListens(now time.Time, pending pendingListens,
+	owners func(startedAt map[uint32]time.Time) map[string]uint32) {
+	if len(pending.missing) == 0 {
+		return
+	}
+	inodeToPid := owners(pending.startedAt)
+
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	select {
+	case <-c.done: // removed while the fds were read
+		return
+	default:
+	}
+	for addr, inode := range pending.missing {
+		owned, orphaned := c.listenOwnershipLocked(addr)
+		if owned { // its listen event was handled while the fds were read
+			continue
+		}
+		pid, found := inodeToPid[inode]
+		if !found || c.processes[pid] == nil {
+			if orphaned {
+				agentMetrics.listensUnattributed.Inc()
+			}
+			continue
+		}
+		for owner := range c.listens[addr] {
+			if c.processes[owner] == nil {
+				delete(c.listens[addr], owner)
+			}
+		}
+		klog.Warningln("missing listen found:", addr, pid)
+		source := attributionGCMissing
+		if orphaned {
+			source = attributionGCRekey
+		}
+		agentMetrics.listenAttributions.WithLabelValues(source).Inc()
+		c.onListenOpen(pid, addr, true)
+	}
+}
+
+// readInodeOwners maps the socket inodes the given processes hold to one of them. It reads
+// /proc and takes no lock.
+func readInodeOwners(startedAt map[uint32]time.Time) map[string]uint32 {
 	fdsByPid := map[uint32][]proc.Fd{}
-	startedAt := map[uint32]time.Time{}
-	for pid, p := range c.processes {
+	for pid := range startedAt {
 		fds, err := readFdsFn(pid)
 		if err != nil {
 			klog.Warningln(err)
 			continue
 		}
 		fdsByPid[pid] = fds
-		startedAt[pid] = p.StartedAt
 	}
 	return pickInodeOwners(fdsByPid, startedAt)
 }
