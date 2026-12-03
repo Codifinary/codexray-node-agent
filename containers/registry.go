@@ -411,6 +411,11 @@ func (r *Registry) handleListenOpen(pid uint32, addr netaddr.IPPort) {
 	}
 	r.revalidatePidMapping(pid)
 	c := r.getOrCreateContainer(pid)
+	if c == nil && r.containersByPidIgnored[pid] != nil {
+		// A process outside any tracked container: no container's resync can find its socket.
+		agentMetrics.listenOpenEvents.WithLabelValues(listenIgnored).Inc()
+		return
+	}
 	if c == nil {
 		// A forking daemon's listener often exits before its listen event is handled, even
 		// before its start event is; the socket then lives on in a child, which a resync of

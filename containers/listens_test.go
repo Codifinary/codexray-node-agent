@@ -184,6 +184,23 @@ func TestLateListenOfAnUnseenProcessResyncsRecentlyStartedContainers(t *testing.
 		"only stale entries: nothing to resync")
 }
 
+func TestListenOfAnIgnoredProcessResyncsNothing(t *testing.T) {
+	const ignoredPid = 4_000_000
+	now := time.Now()
+	recent := newTestContainer()
+	recent.listenResyncCh = make(chan struct{}, 1)
+	r := &Registry{containersByPid: map[uint32]*Container{},
+		containersByPidIgnored: map[uint32]*time.Time{ignoredPid: &now},
+		exitedPids:             map[uint32]exitedPid{}, recentStarts: map[*Container]time.Time{recent: now}}
+	ignored := counterValue(t, agentMetrics.listenOpenEvents, listenIgnored)
+	resyncs := counterValue(t, agentMetrics.listenOpenEvents, listenResyncRequested)
+
+	r.handleListenOpen(ignoredPid, netaddr.MustParseIPPort("0.0.0.0:8080"))
+	assert.Empty(t, recent.listenResyncCh, "no container's resync can find an ignored process's socket")
+	assert.Equal(t, ignored+1, counterValue(t, agentMetrics.listenOpenEvents, listenIgnored))
+	assert.Equal(t, resyncs, counterValue(t, agentMetrics.listenOpenEvents, listenResyncRequested))
+}
+
 func TestRecentStartsArePrunedWithoutListens(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	recent, idle := newTestContainer(), newTestContainer()
