@@ -574,7 +574,8 @@ func (c *Container) refreshMetadata(cgroupID, dockerID string, delay time.Durati
 }
 
 // sameProcessStartSlack is how far apart two start times of one pid may be and still be the
-// same process: taskstats and /proc round them differently.
+// same process: taskstats and /proc round them differently. A pid reused within it in the same
+// container, its exit unseen, is taken for the old process; that is rare enough to accept.
 const sameProcessStartSlack = 2 * time.Second
 
 // processStartTime is when pid started, and the registration result it stands for.
