@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/codifinary/codexray-node-agent/cgroup"
 	"github.com/codifinary/codexray-node-agent/internal/dockerclient"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -47,6 +48,18 @@ func TestDockerdInspectVersionData(t *testing.T) {
 	assert.Equal(t, "/var/log/x.log", md.logPath)
 	assert.Equal(t, map[string]string{"NOMAD_JOB_NAME": "j"}, md.env,
 		"only the Nomad keys are kept: the OTEL ones are parsed into the service name and version, then dropped")
+}
+
+func TestNomadContainerIdComesFromTheKeptEnv(t *testing.T) {
+	md := &ContainerMetadata{name: "shop", env: dockerEnv([]string{"NOMAD_NAMESPACE=ns", "NOMAD_JOB_NAME=job",
+		"NOMAD_GROUP_NAME=group", "NOMAD_ALLOC_ID=alloc", "NOMAD_TASK_NAME=task", "NOMAD_REGION=r", "PATH=/bin"})}
+	cg := &cgroup.Cgroup{ContainerType: cgroup.ContainerTypeDocker, ContainerId: "4d1f9c"}
+	assert.Equal(t, ContainerID("/nomad/ns/job/group/alloc/task"), calcId(cg, md),
+		"dockerEnv keeps every key calcId needs")
+	assert.Len(t, md.env, len(nomadEnvKeys), "and nothing else")
+
+	delete(md.env, "NOMAD_TASK_NAME")
+	assert.Equal(t, ContainerID("/docker/shop"), calcId(cg, md), "a Nomad id needs all its keys")
 }
 
 func TestDockerdInspectWithoutConfigOrHostConfig(t *testing.T) {

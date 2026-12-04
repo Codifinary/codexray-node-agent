@@ -149,13 +149,18 @@ func dockerPublishedListens(ports map[dockerclient.Port][]dockerclient.PortBindi
 	return res, invalid
 }
 
-// dockerEnvKeys are the env keys the agent reads: the Nomad ids calcId builds a container id
-// from, and the OpenTelemetry service identity, which DockerdInspect parses and then drops.
-// The rest of the env is not kept.
-var dockerEnvKeys = map[string]bool{
-	"NOMAD_ALLOC_ID": true, "NOMAD_GROUP_NAME": true, "NOMAD_JOB_NAME": true, "NOMAD_NAMESPACE": true, "NOMAD_TASK_NAME": true,
-	common.OtelServiceNameEnv: true, common.OtelResourceAttributesEnv: true,
-}
+// nomadEnvKeys are the env keys calcId builds a Nomad container id from, in the order of its path.
+var nomadEnvKeys = []string{"NOMAD_NAMESPACE", "NOMAD_JOB_NAME", "NOMAD_GROUP_NAME", "NOMAD_ALLOC_ID", "NOMAD_TASK_NAME"}
+
+// dockerEnvKeys are the env keys the agent reads: nomadEnvKeys, and the OpenTelemetry service
+// identity, which DockerdInspect parses and then drops. The rest of the env is not kept.
+var dockerEnvKeys = func() map[string]bool {
+	keys := map[string]bool{common.OtelServiceNameEnv: true, common.OtelResourceAttributesEnv: true}
+	for _, k := range nomadEnvKeys {
+		keys[k] = true
+	}
+	return keys
+}()
 
 func dockerEnv(env []string) map[string]string {
 	res := map[string]string{}

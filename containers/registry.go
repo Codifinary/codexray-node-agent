@@ -656,15 +656,14 @@ func calcId(cg *cgroup.Cgroup, md *ContainerMetadata) ContainerID {
 		}
 		return ContainerID(fmt.Sprintf("/swarm/%s/%s/%s", namespace, service, taskNameParts[1]))
 	}
-	if md.env != nil {
-		allocId := md.env["NOMAD_ALLOC_ID"]
-		group := md.env["NOMAD_GROUP_NAME"]
-		job := md.env["NOMAD_JOB_NAME"]
-		namespace := md.env["NOMAD_NAMESPACE"]
-		task := md.env["NOMAD_TASK_NAME"]
-		if allocId != "" && group != "" && job != "" && namespace != "" && task != "" {
-			return ContainerID(fmt.Sprintf("/nomad/%s/%s/%s/%s/%s", namespace, job, group, allocId, task))
+	nomad := make([]string, 0, len(nomadEnvKeys))
+	for _, k := range nomadEnvKeys {
+		if v := md.env[k]; v != "" {
+			nomad = append(nomad, v)
 		}
+	}
+	if len(nomad) == len(nomadEnvKeys) {
+		return ContainerID("/nomad/" + strings.Join(nomad, "/"))
 	}
 	if md.name == "" { // should be "pure" dockerd container here
 		klog.Warningln("empty dockerd container name for:", cg.ContainerId)
