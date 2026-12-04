@@ -236,7 +236,7 @@ func NewContainer(id ContainerID, cg *cgroup.Cgroup, md *ContainerMetadata, pid 
 					continue
 				}
 				resync = nil
-				c.resyncListens(t)
+				c.revalidateSockets(t, false)
 			}
 		}
 	}()
@@ -1332,13 +1332,23 @@ func (c *Container) runLogParser(logPath string) {
 }
 
 func (c *Container) gc(now time.Time) {
+	c.revalidateSockets(now, true)
+}
+
+// revalidateSockets reconciles the listens with the kernel's sockets: gone ones close, and one
+// no registered process owns moves to the registered process holding its socket. gc also drops
+// the connections the scan no longer finds; a listen resync (after a listen's owner exited)
+// doesn't, so one another process keeps open is reported again within seconds.
+func (c *Container) revalidateSockets(now time.Time, gcConnections bool) {
 	c.lock.Lock()
 	listens, established, complete := c.scanSocketsLocked()
 	var pending pendingListens
 	if complete {
 		pending = c.closeGoneListensLocked(now, listens)
 	}
-	c.gcConnectionsLocked(now, established)
+	if gcConnections {
+		c.gcConnectionsLocked(now, established)
+	}
 	c.lock.Unlock()
 
 	c.attributeMissingListens(now, pending, readInodeOwners)
@@ -1415,32 +1425,6 @@ func (c *Container) scanSocketsLocked() (map[netaddr.IPPort]string, map[Connecti
 		}
 	}
 	return listens, established, true
-}
-
-// resyncListens revalidates the listens soon after a listen's owner exited, so one another
-// process keeps open (a forking daemon, a handed-over socket) is reported again within seconds.
-func (c *Container) resyncListens(now time.Time) {
-	c.lock.Lock()
-	listens, _, complete := c.scanSocketsLocked()
-	var pending pendingListens
-	if complete {
-		pending = c.closeGoneListensLocked(now, listens)
-	}
-	c.lock.Unlock()
-
-	c.attributeMissingListens(now, pending, readInodeOwners)
-}
-
-// revalidateListens reconciles the listens with the kernel's (address -> socket inode): gone
-// ones close, and one with no open entry of a registered process moves to the registered
-// process that holds its socket. owners maps socket inodes to those of the given processes.
-// gc and resyncListens do the same, closing gone listens under the lock of their socket scan.
-func (c *Container) revalidateListens(now time.Time, actualListens map[netaddr.IPPort]string,
-	owners func(startedAt map[uint32]time.Time) map[string]uint32) {
-	c.lock.Lock()
-	pending := c.closeGoneListensLocked(now, actualListens)
-	c.lock.Unlock()
-	c.attributeMissingListens(now, pending, owners)
 }
 
 // pendingListens are the listens a socket scan found that no registered process owns, and

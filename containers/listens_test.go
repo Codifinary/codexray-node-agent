@@ -19,6 +19,16 @@ func listenProcess(pid uint32, startedAt time.Time, netNs string) *Process {
 	return &Process{Pid: pid, StartedAt: startedAt, netNsId: netNs}
 }
 
+// revalidateListens runs revalidateSockets' listen steps on a given socket scan: actualListens
+// maps addresses to socket inodes, and owners stands in for reading the processes' fds.
+func revalidateListens(c *Container, now time.Time, actualListens map[netaddr.IPPort]string,
+	owners func(startedAt map[uint32]time.Time) map[string]uint32) {
+	c.lock.Lock()
+	pending := c.closeGoneListensLocked(now, actualListens)
+	c.lock.Unlock()
+	c.attributeMissingListens(now, pending, owners)
+}
+
 func TestDeadOwnerListenMovesToTheProcessHoldingTheSocket(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	addr := netaddr.MustParseIPPort("10.0.0.5:8080")
@@ -29,7 +39,7 @@ func TestDeadOwnerListenMovesToTheProcessHoldingTheSocket(t *testing.T) {
 	assert.Equal(t, map[netaddr.IPPort]int{addr: 0}, c.getListens(), "an unregistered owner's listen reads as closed")
 
 	rekeys := counterValue(t, agentMetrics.listenAttributions, attributionGCRekey)
-	c.revalidateListens(now, map[netaddr.IPPort]string{addr: "777"}, func(map[uint32]time.Time) map[string]uint32 {
+	revalidateListens(c, now, map[netaddr.IPPort]string{addr: "777"}, func(map[uint32]time.Time) map[string]uint32 {
 		return map[string]uint32{"777": 200}
 	})
 	assert.Equal(t, map[netaddr.IPPort]int{addr: 1}, c.getListens())
@@ -43,7 +53,7 @@ func TestOwnedListenSkipsTheFdScan(t *testing.T) {
 	c := newTestContainer()
 	c.processes[200] = listenProcess(200, time.Unix(1, 0), "NS(1:2)")
 	c.listens[addr] = map[uint32]*ListenDetails{200: {}}
-	c.revalidateListens(time.Unix(2, 0), map[netaddr.IPPort]string{addr: "777"}, func(map[uint32]time.Time) map[string]uint32 {
+	revalidateListens(c, time.Unix(2, 0), map[netaddr.IPPort]string{addr: "777"}, func(map[uint32]time.Time) map[string]uint32 {
 		t.Fatal("no fds are read while every listen has a registered owner")
 		return nil
 	})
@@ -58,9 +68,9 @@ func TestVanishedListenClosesThenAgesOut(t *testing.T) {
 	c.listens[addr] = map[uint32]*ListenDetails{200: {}}
 	noOwners := func(map[uint32]time.Time) map[string]uint32 { return nil }
 
-	c.revalidateListens(now, map[netaddr.IPPort]string{}, noOwners)
+	revalidateListens(c, now, map[netaddr.IPPort]string{}, noOwners)
 	assert.Equal(t, map[netaddr.IPPort]int{addr: 0}, c.getListens(), "closed, still reported for a while")
-	c.revalidateListens(now.Add(gcInterval+time.Second), map[netaddr.IPPort]string{}, noOwners)
+	revalidateListens(c, now.Add(gcInterval+time.Second), map[netaddr.IPPort]string{}, noOwners)
 	assert.Empty(t, c.listens)
 }
 
@@ -77,7 +87,7 @@ func TestOrphanedListenWithoutAHolderIsCounted(t *testing.T) {
 	c.processes[300] = listenProcess(300, time.Unix(1, 0), "NS(1:2)")
 	c.listens[addr] = map[uint32]*ListenDetails{100: {}}
 	before := counterOf(t, agentMetrics.listensUnattributed)
-	c.revalidateListens(time.Unix(2, 0), map[netaddr.IPPort]string{addr: "777"}, func(map[uint32]time.Time) map[string]uint32 { return nil })
+	revalidateListens(c, time.Unix(2, 0), map[netaddr.IPPort]string{addr: "777"}, func(map[uint32]time.Time) map[string]uint32 { return nil })
 	assert.Equal(t, before+1, counterOf(t, agentMetrics.listensUnattributed))
 	assert.Equal(t, map[netaddr.IPPort]int{addr: 0}, c.getListens(), "no registered process holds it")
 }
@@ -99,7 +109,7 @@ func TestMissingListenIsAddedForItsHolder(t *testing.T) {
 	c.processes[200] = listenProcess(200, time.Unix(1, 0), "NS(1:2)")
 	missing := counterValue(t, agentMetrics.listenAttributions, attributionGCMissing)
 	// other belongs to a process outside the container that shares its network namespace.
-	c.revalidateListens(time.Unix(2, 0), map[netaddr.IPPort]string{addr: "777", other: "888"}, func(map[uint32]time.Time) map[string]uint32 {
+	revalidateListens(c, time.Unix(2, 0), map[netaddr.IPPort]string{addr: "777", other: "888"}, func(map[uint32]time.Time) map[string]uint32 {
 		return map[string]uint32{"777": 200}
 	})
 	assert.Equal(t, map[netaddr.IPPort]int{addr: 1}, c.getListens())
@@ -118,7 +128,7 @@ func orphanedListen(addr netaddr.IPPort) *Container {
 func TestListenOwnersFdsAreReadWithoutTheLock(t *testing.T) {
 	addr := netaddr.MustParseIPPort("10.0.0.5:8080")
 	c := orphanedListen(addr)
-	c.revalidateListens(time.Unix(2, 0), map[netaddr.IPPort]string{addr: "777"}, func(startedAt map[uint32]time.Time) map[string]uint32 {
+	revalidateListens(c, time.Unix(2, 0), map[netaddr.IPPort]string{addr: "777"}, func(startedAt map[uint32]time.Time) map[string]uint32 {
 		require.True(t, c.lock.TryLock(), "Collect and the event loop must not wait on the fd read")
 		c.lock.Unlock()
 		assert.Equal(t, map[uint32]time.Time{200: time.Unix(1, 0)}, startedAt, "the processes registered at the scan")
@@ -132,7 +142,7 @@ func TestListenOpenedWhileFdsAreReadIsKept(t *testing.T) {
 	c := orphanedListen(addr)
 	c.processes[300] = listenProcess(300, time.Unix(1, 0), "NS(1:2)")
 	rekeys := counterValue(t, agentMetrics.listenAttributions, attributionGCRekey)
-	c.revalidateListens(time.Unix(2, 0), map[netaddr.IPPort]string{addr: "777"}, func(map[uint32]time.Time) map[string]uint32 {
+	revalidateListens(c, time.Unix(2, 0), map[netaddr.IPPort]string{addr: "777"}, func(map[uint32]time.Time) map[string]uint32 {
 		require.True(t, c.lock.TryLock())
 		c.listens[addr][300] = &ListenDetails{} // its listen event, handled meanwhile
 		c.lock.Unlock()
@@ -147,7 +157,7 @@ func TestHolderThatExitsWhileFdsAreReadGetsNoListen(t *testing.T) {
 	addr := netaddr.MustParseIPPort("10.0.0.5:8080")
 	c := orphanedListen(addr)
 	before := counterOf(t, agentMetrics.listensUnattributed)
-	c.revalidateListens(time.Unix(2, 0), map[netaddr.IPPort]string{addr: "777"}, func(map[uint32]time.Time) map[string]uint32 {
+	revalidateListens(c, time.Unix(2, 0), map[netaddr.IPPort]string{addr: "777"}, func(map[uint32]time.Time) map[string]uint32 {
 		require.True(t, c.lock.TryLock())
 		delete(c.processes, 200)
 		c.lock.Unlock()
@@ -162,7 +172,7 @@ func TestContainerClosedWhileFdsAreReadIsLeftAlone(t *testing.T) {
 	c := orphanedListen(addr)
 	c.done = make(chan struct{})
 	rekeys := counterValue(t, agentMetrics.listenAttributions, attributionGCRekey)
-	c.revalidateListens(time.Unix(2, 0), map[netaddr.IPPort]string{addr: "777"}, func(map[uint32]time.Time) map[string]uint32 {
+	revalidateListens(c, time.Unix(2, 0), map[netaddr.IPPort]string{addr: "777"}, func(map[uint32]time.Time) map[string]uint32 {
 		close(c.done)
 		return map[string]uint32{"777": 200}
 	})
