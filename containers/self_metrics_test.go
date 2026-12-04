@@ -29,6 +29,7 @@ func TestSelfMetricsStartAtZero(t *testing.T) {
 		"node_agent_process_registrations_total":     4,
 		"node_agent_listen_attributions_total":       3,
 		"node_agent_listens_unattributed_total":      1,
+		"node_agent_listen_resyncs_total":            2,
 		"node_agent_docker_port_bindings_total":      3,
 		"node_agent_docker_metadata_refreshes_total": 3,
 	}, series, "every label value is exported from the start, at 0")

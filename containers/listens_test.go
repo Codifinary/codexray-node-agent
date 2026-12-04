@@ -10,6 +10,7 @@ import (
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/time/rate"
 	"inet.af/netaddr"
 )
 
@@ -210,6 +211,32 @@ func TestOwnerExitAsksForAResync(t *testing.T) {
 	assert.Empty(t, c.listenResyncCh, "a process without listens")
 	c.onProcessExit(200, false)
 	assert.Len(t, c.listenResyncCh, 1, "the listen's owner")
+}
+
+func TestListenResyncsOfAContainerAreSpacedOut(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	p := listenResyncPacer{limiter: rate.NewLimiter(rate.Inf, 0)}
+	assert.Equal(t, listenResyncDelay, p.wait(now), "no resync ran yet")
+	p.last = now.Add(-10 * time.Second)
+	assert.Equal(t, listenResyncMinInterval-10*time.Second, p.wait(now), "the last one ran 10s ago")
+	p.last = now.Add(-time.Minute)
+	assert.Equal(t, listenResyncDelay, p.wait(now))
+}
+
+func TestNodeWideLimitHoldsListenResyncsBack(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	p := listenResyncPacer{limiter: rate.NewLimiter(rate.Every(time.Second), 1)}
+	ran := counterValue(t, agentMetrics.listenResyncs, resyncRun)
+	throttled := counterValue(t, agentMetrics.listenResyncs, resyncThrottled)
+
+	assert.True(t, p.admit(now))
+	assert.Equal(t, now, p.last)
+	assert.False(t, p.admit(now.Add(100*time.Millisecond)), "the node-wide budget is spent")
+	assert.Equal(t, now, p.last, "a resync held back didn't run")
+	assert.True(t, p.admit(now.Add(time.Second)))
+	assert.Equal(t, now.Add(time.Second), p.last)
+	assert.Equal(t, ran+2, counterValue(t, agentMetrics.listenResyncs, resyncRun))
+	assert.Equal(t, throttled+1, counterValue(t, agentMetrics.listenResyncs, resyncThrottled))
 }
 
 func TestLateListenOfAnExitedProcessResyncsItsContainer(t *testing.T) {

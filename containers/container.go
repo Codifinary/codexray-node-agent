@@ -26,6 +26,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/vishvananda/netns"
 	"golang.org/x/exp/maps"
+	"golang.org/x/time/rate"
 	"inet.af/netaddr"
 	"k8s.io/klog/v2"
 )
@@ -217,6 +218,7 @@ func NewContainer(id ContainerID, cg *cgroup.Cgroup, md *ContainerMetadata, pid 
 	go func() {
 		ticker := time.NewTicker(gcInterval)
 		defer ticker.Stop()
+		pacer := listenResyncPacer{limiter: listenResyncLimiter}
 		var resync <-chan time.Time
 		for {
 			select {
@@ -226,9 +228,13 @@ func NewContainer(id ContainerID, cg *cgroup.Cgroup, md *ContainerMetadata, pid 
 				c.gc(t)
 			case <-c.listenResyncCh:
 				if resync == nil {
-					resync = time.After(listenResyncDelay)
+					resync = time.After(pacer.wait(time.Now()))
 				}
 			case t := <-resync:
+				if !pacer.admit(t) {
+					resync = time.After(listenResyncRetry)
+					continue
+				}
 				resync = nil
 				c.resyncListens(t)
 			}
@@ -636,6 +642,43 @@ func (c *Container) onProcessExit(pid uint32, oomKill bool) {
 
 // listenResyncDelay lets the processes a listen's owner leaves behind settle before the resync.
 var listenResyncDelay = 5 * time.Second
+
+// listenResyncMinInterval is the least time between two listen resyncs of one container. A
+// resync reads the container's sockets and its processes' fds, and neither a listen handed
+// over again and again nor a process that listens and exits in a loop may keep it rescanning.
+const listenResyncMinInterval = 30 * time.Second
+
+// listenResyncLimiter caps the listen resyncs of all containers together: a listen of an
+// unknown pid resyncs every container that just started a process. A resync it holds back is
+// tried again after listenResyncRetry, not dropped, as gc would only find its listen minutes later.
+var listenResyncLimiter = rate.NewLimiter(rate.Every(time.Second), 10)
+
+const listenResyncRetry = time.Second
+
+// listenResyncPacer spaces out the listen resyncs of one container; only its goroutine uses it.
+type listenResyncPacer struct {
+	limiter *rate.Limiter // node-wide
+	last    time.Time     // when the last resync ran
+}
+
+// wait is how long after now a resync asked for at now runs.
+func (p *listenResyncPacer) wait(now time.Time) time.Duration {
+	if d := p.last.Add(listenResyncMinInterval).Sub(now); d > listenResyncDelay {
+		return d
+	}
+	return listenResyncDelay
+}
+
+// admit reports whether a due resync may run at now under the node-wide limit, and notes when it ran.
+func (p *listenResyncPacer) admit(now time.Time) bool {
+	if !p.limiter.AllowN(now, 1) {
+		agentMetrics.listenResyncs.WithLabelValues(resyncThrottled).Inc()
+		return false
+	}
+	agentMetrics.listenResyncs.WithLabelValues(resyncRun).Inc()
+	p.last = now
+	return true
+}
 
 // requestListenResync asks the container goroutine to revalidate the listens soon; it never blocks.
 func (c *Container) requestListenResync() {

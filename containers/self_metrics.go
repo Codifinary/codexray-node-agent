@@ -15,6 +15,7 @@ type selfMetrics struct {
 	processRegistrations    *prometheus.CounterVec
 	listenAttributions      *prometheus.CounterVec
 	listensUnattributed     prometheus.Counter
+	listenResyncs           *prometheus.CounterVec
 	dockerPortBindings      *prometheus.CounterVec
 	dockerMetadataRefreshes *prometheus.CounterVec
 }
@@ -51,6 +52,10 @@ const (
 	refreshOK      = "ok"
 	refreshError   = "error"
 	refreshSkipped = "skipped"
+
+	resyncRun = "run"
+	// resyncThrottled: the node-wide limit held a due resync back; it is tried again shortly.
+	resyncThrottled = "throttled"
 )
 
 var agentMetrics = newSelfMetrics()
@@ -78,6 +83,9 @@ func newSelfMetrics() *selfMetrics {
 			attributionEventRetry, attributionGCMissing, attributionGCRekey),
 		listensUnattributed: prometheus.NewCounter(prometheus.CounterOpts{Name: "node_agent_listens_unattributed_total",
 			Help: "Listens still open in the kernel that no registered process of their container holds, so they are not reported"}),
+		listenResyncs: counterVec("node_agent_listen_resyncs_total",
+			"Due listen resyncs of a container, by whether they ran or the node-wide limit held them back", "result",
+			resyncRun, resyncThrottled),
 		dockerPortBindings: counterVec("node_agent_docker_port_bindings_total",
 			"Docker published TCP port bindings by what became of them", "result", bindingOK, bindingParseFailed, bindingPortFiltered),
 		dockerMetadataRefreshes: counterVec("node_agent_docker_metadata_refreshes_total",
@@ -87,5 +95,5 @@ func newSelfMetrics() *selfMetrics {
 
 func (m *selfMetrics) collectors() []prometheus.Collector {
 	return []prometheus.Collector{m.listenOpenEvents, m.containerLookupFailures, m.processRegistrations,
-		m.listenAttributions, m.listensUnattributed, m.dockerPortBindings, m.dockerMetadataRefreshes}
+		m.listenAttributions, m.listensUnattributed, m.listenResyncs, m.dockerPortBindings, m.dockerMetadataRefreshes}
 }
