@@ -196,6 +196,7 @@ func (r *Registry) handleEvents(ch <-chan ebpftracer.Event) {
 			}
 			r.containersByPidIgnored = map[uint32]*time.Time{}
 			r.pruneRecentStarts(now)
+			r.pruneExitedPids(now)
 			activeIPs := map[netaddr.IP]struct{}{}
 			for id, c := range r.containersById {
 				for dst := range c.lastConnectionAttempts {
@@ -337,11 +338,23 @@ type exitedPid struct {
 // exitedPidTTL is how long after a process exits its late listen events are still tied to its container.
 const exitedPidTTL = 30 * time.Second
 
+// maxExitedPids caps exitedPids: in a fork storm, exitedPidTTL of exits could otherwise
+// approach pid_max. A late listen of a pid it had no room for falls back to resyncing the
+// containers that just started a process.
+const maxExitedPids = 1 << 16
+
 func (r *Registry) rememberExitedPid(pid uint32, c *Container, now time.Time) {
-	r.exitedPids[pid] = exitedPid{container: c, at: now}
-	if now.Sub(r.exitedPidsPrunedAt) < exitedPidTTL {
+	if now.Sub(r.exitedPidsPrunedAt) >= exitedPidTTL {
+		r.pruneExitedPids(now)
+	}
+	if _, known := r.exitedPids[pid]; !known && len(r.exitedPids) >= maxExitedPids {
 		return
 	}
+	r.exitedPids[pid] = exitedPid{container: c, at: now}
+}
+
+// pruneExitedPids forgets the pids that exited exitedPidTTL or longer ago.
+func (r *Registry) pruneExitedPids(now time.Time) {
 	for p, exited := range r.exitedPids {
 		if now.Sub(exited.at) >= exitedPidTTL {
 			delete(r.exitedPids, p)

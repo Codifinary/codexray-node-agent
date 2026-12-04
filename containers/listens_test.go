@@ -2,6 +2,7 @@ package containers
 
 import (
 	"context"
+	"sort"
 	"testing"
 	"time"
 
@@ -310,6 +311,36 @@ func TestExitedPidsArePruned(t *testing.T) {
 	r.rememberExitedPid(1, nil, now)
 	r.rememberExitedPid(2, nil, now.Add(exitedPidTTL))
 	assert.Equal(t, []uint32{2}, keysOf(r.exitedPids), "the first is past its TTL")
+}
+
+func TestExitedPidsAreCapped(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	c, other := newTestContainer(), newTestContainer()
+	r := &Registry{exitedPids: map[uint32]exitedPid{}}
+	for pid := uint32(1); pid <= maxExitedPids; pid++ {
+		r.rememberExitedPid(pid, c, now)
+	}
+	r.rememberExitedPid(maxExitedPids+1, c, now.Add(time.Second))
+	assert.Len(t, r.exitedPids, maxExitedPids)
+	assert.NotContains(t, r.exitedPids, uint32(maxExitedPids+1), "no room for a new pid")
+	r.rememberExitedPid(1, other, now.Add(time.Second))
+	assert.Same(t, other, r.exitedPids[1].container, "a known pid is still updated")
+
+	r.rememberExitedPid(maxExitedPids+1, c, now.Add(exitedPidTTL))
+	assert.Equal(t, []uint32{1, maxExitedPids + 1}, sortedKeys(r.exitedPids), "past the TTL, the old ones are pruned")
+}
+
+func TestGcPrunesExitedPidsWithoutExits(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	r := &Registry{exitedPids: map[uint32]exitedPid{1: {at: now.Add(-exitedPidTTL)}, 2: {at: now}}}
+	r.pruneExitedPids(now)
+	assert.Equal(t, []uint32{2}, keysOf(r.exitedPids))
+}
+
+func sortedKeys(m map[uint32]exitedPid) []uint32 {
+	res := keysOf(m)
+	sort.Slice(res, func(i, j int) bool { return res[i] < res[j] })
+	return res
 }
 
 func keysOf(m map[uint32]exitedPid) []uint32 {
