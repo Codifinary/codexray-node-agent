@@ -57,8 +57,16 @@ type Registry struct {
 	containersByCgroupId   map[string]*Container
 	containersByPid        map[uint32]*Container
 	containersByPidIgnored map[uint32]*time.Time
-	ip2fqdn                map[netaddr.IP]*common.Domain
-	ip2fqdnLock            sync.RWMutex
+	// exitedPids keeps the container of each pid that exited in the last exitedPidTTL: a
+	// listen event can arrive after its process has already exited.
+	exitedPids         map[uint32]exitedPid
+	exitedPidsPrunedAt time.Time
+	// recentStarts is when each container last registered a process, within recentStartWindow:
+	// a listen whose process exited unseen was most likely handed to a process one of them just
+	// started. It is pruned on every gc tick and when a container is removed.
+	recentStarts map[*Container]time.Time
+	ip2fqdn      map[netaddr.IP]*common.Domain
+	ip2fqdnLock  sync.RWMutex
 
 	processInfoCh chan<- ProcessInfo
 
@@ -116,6 +124,8 @@ func NewRegistry(reg prometheus.Registerer, processInfoCh chan<- ProcessInfo, gp
 		containersByCgroupId:   map[string]*Container{},
 		containersByPid:        map[uint32]*Container{},
 		containersByPidIgnored: map[uint32]*time.Time{},
+		exitedPids:             map[uint32]exitedPid{},
+		recentStarts:           map[*Container]time.Time{},
 		ip2fqdn:                map[netaddr.IP]*common.Domain{},
 
 		processInfoCh: processInfoCh,
@@ -130,6 +140,11 @@ func NewRegistry(reg prometheus.Registerer, processInfoCh chan<- ProcessInfo, gp
 	}
 	if err = reg.Register(r); err != nil {
 		return nil, err
+	}
+	for _, c := range append(agentMetrics.collectors(), ebpftracer.Metrics()...) {
+		if err = reg.Register(c); err != nil {
+			return nil, err
+		}
 	}
 	go r.handleEvents(r.events)
 	if err = r.tracer.Run(r.events); err != nil {
@@ -180,6 +195,8 @@ func (r *Registry) handleEvents(ch <-chan ebpftracer.Event) {
 				}
 			}
 			r.containersByPidIgnored = map[uint32]*time.Time{}
+			r.pruneRecentStarts(now)
+			r.pruneExitedPids(now)
 			activeIPs := map[netaddr.IP]struct{}{}
 			for id, c := range r.containersById {
 				for dst := range c.lastConnectionAttempts {
@@ -203,6 +220,7 @@ func (r *Registry) handleEvents(ch <-chan ebpftracer.Event) {
 					klog.Warningln("failed to unregister container:", id)
 				}
 				delete(r.containersById, id)
+				delete(r.recentStarts, c)
 				c.Close()
 			}
 			r.ip2fqdnLock.Lock()
@@ -245,26 +263,18 @@ func (r *Registry) handleEvents(ch <-chan ebpftracer.Event) {
 			}
 			switch e.Type {
 			case ebpftracer.EventTypeProcessStart:
-				c, seen := r.containersByPid[e.Pid]
-				switch { // possible pids wraparound + missed `process-exit` event
-				case c == nil && seen: // ignored
-					delete(r.containersByPid, e.Pid)
-				case c != nil: // revalidating by cgroup
-					cg, err := proc.ReadCgroup(e.Pid)
-					if err != nil || cg.Id != c.cgroup.Id {
-						delete(r.containersByPid, e.Pid)
-						c.onProcessExit(e.Pid, false)
-					}
-				}
+				r.revalidatePidMapping(e.Pid)
 				if c := r.getOrCreateContainer(e.Pid); c != nil {
 					p := c.onProcessStart(e.Pid)
-					if r.processInfoCh != nil && p != nil {
-						r.processInfoCh <- ProcessInfo{Pid: p.Pid, ContainerId: c.id, StartedAt: p.StartedAt, Flags: p.Flags}
+					if p != nil {
+						r.recentStarts[c] = time.Now()
 					}
+					r.sendProcessInfo(c, p)
 				}
 			case ebpftracer.EventTypeProcessExit:
 				if c := r.containersByPid[e.Pid]; c != nil {
 					c.onProcessExit(e.Pid, e.Reason == ebpftracer.EventReasonOOMKill)
+					r.rememberExitedPid(e.Pid, c, time.Now())
 				}
 				delete(r.containersByPid, e.Pid)
 
@@ -274,11 +284,7 @@ func (r *Registry) handleEvents(ch <-chan ebpftracer.Event) {
 				}
 
 			case ebpftracer.EventTypeListenOpen:
-				if c := r.getOrCreateContainer(e.Pid); c != nil {
-					c.onListenOpen(e.Pid, e.SrcAddr, false)
-				} else {
-					klog.Infoln("TCP listen open from unknown container", e)
-				}
+				r.handleListenOpen(e.Pid, e.SrcAddr)
 			case ebpftracer.EventTypeListenClose:
 				if c := r.containersByPid[e.Pid]; c != nil {
 					c.onListenClose(e.Pid, e.SrcAddr)
@@ -324,6 +330,125 @@ func (r *Registry) handleEvents(ch <-chan ebpftracer.Event) {
 	}
 }
 
+type exitedPid struct {
+	container *Container
+	at        time.Time
+}
+
+// exitedPidTTL is how long after a process exits its late listen events are still tied to its container.
+const exitedPidTTL = 30 * time.Second
+
+// maxExitedPids caps exitedPids: in a fork storm, exitedPidTTL of exits could otherwise
+// approach pid_max. A late listen of a pid it had no room for falls back to resyncing the
+// containers that just started a process.
+const maxExitedPids = 1 << 16
+
+func (r *Registry) rememberExitedPid(pid uint32, c *Container, now time.Time) {
+	if now.Sub(r.exitedPidsPrunedAt) >= exitedPidTTL {
+		r.pruneExitedPids(now)
+	}
+	if _, known := r.exitedPids[pid]; !known && len(r.exitedPids) >= maxExitedPids {
+		return
+	}
+	r.exitedPids[pid] = exitedPid{container: c, at: now}
+}
+
+// pruneExitedPids forgets the pids that exited exitedPidTTL or longer ago.
+func (r *Registry) pruneExitedPids(now time.Time) {
+	for p, exited := range r.exitedPids {
+		if now.Sub(exited.at) >= exitedPidTTL {
+			delete(r.exitedPids, p)
+		}
+	}
+	r.exitedPidsPrunedAt = now
+}
+
+// recentStartWindow is how recently a container must have registered a process for an unseen
+// pid's listen to resync it: the socket went to a process started around the listen.
+const recentStartWindow = 10 * time.Second
+
+// pruneRecentStarts forgets the containers that registered no process within recentStartWindow,
+// so the map holds only containers a listen may still be resynced for.
+func (r *Registry) pruneRecentStarts(now time.Time) {
+	for c, at := range r.recentStarts {
+		if now.Sub(at) >= recentStartWindow {
+			delete(r.recentStarts, c)
+		}
+	}
+}
+
+// requestListenResyncsFor asks for a listen resync of the container pid exited from, or else of
+// every container that registered a process within recentStartWindow; it reports whether it asked any.
+func (r *Registry) requestListenResyncsFor(pid uint32, now time.Time) bool {
+	if exited, ok := r.exitedPids[pid]; ok && now.Sub(exited.at) < exitedPidTTL {
+		exited.container.requestListenResync()
+		return true
+	}
+	r.pruneRecentStarts(now)
+	for c := range r.recentStarts {
+		c.requestListenResync()
+	}
+	return len(r.recentStarts) > 0
+}
+
+// revalidatePidMapping forgets pid's container when the pid now lives in another cgroup: pids
+// wrap around and a process-exit event can be missed.
+func (r *Registry) revalidatePidMapping(pid uint32) {
+	c, seen := r.containersByPid[pid]
+	switch {
+	case c == nil && seen: // ignored
+		delete(r.containersByPid, pid)
+	case c != nil:
+		cg, err := proc.ReadCgroup(pid)
+		if err != nil || cg.Id != c.cgroup.Id {
+			delete(r.containersByPid, pid)
+			c.onProcessExit(pid, false)
+			r.rememberExitedPid(pid, c, time.Now())
+		}
+	}
+}
+
+func (r *Registry) sendProcessInfo(c *Container, p *Process) {
+	if r.processInfoCh != nil && p != nil {
+		r.processInfoCh <- ProcessInfo{Pid: p.Pid, ContainerId: c.id, StartedAt: p.StartedAt, Flags: p.Flags}
+	}
+}
+
+// handleListenOpen stores a listen with its container, registering the listening process
+// first if its start event was missed or could not be handled: an unregistered owner's
+// listen is never reported.
+func (r *Registry) handleListenOpen(pid uint32, addr netaddr.IPPort) {
+	if common.PortFilter.ShouldBeSkipped(addr.Port()) {
+		agentMetrics.listenOpenEvents.WithLabelValues(listenPortFiltered).Inc()
+		return
+	}
+	r.revalidatePidMapping(pid)
+	c := r.getOrCreateContainer(pid)
+	if c == nil && r.containersByPidIgnored[pid] != nil {
+		// A process outside any tracked container: no container's resync can find its socket.
+		agentMetrics.listenOpenEvents.WithLabelValues(listenIgnored).Inc()
+		return
+	}
+	if c == nil {
+		// A forking daemon's listener often exits before its listen event is handled, even
+		// before its start event is; the socket then lives on in a child, which a resync of
+		// the child's container finds.
+		if r.requestListenResyncsFor(pid, time.Now()) {
+			agentMetrics.listenOpenEvents.WithLabelValues(listenResyncRequested).Inc()
+			return
+		}
+		agentMetrics.listenOpenEvents.WithLabelValues(listenNoContainer).Inc()
+		klog.Infoln("TCP listen open from unknown container", pid, addr)
+		return
+	}
+	if p := c.ensureProcess(pid); p != nil {
+		agentMetrics.listenAttributions.WithLabelValues(attributionEventRetry).Inc()
+		r.sendProcessInfo(c, p)
+	}
+	agentMetrics.listenOpenEvents.WithLabelValues(listenStored).Inc()
+	c.onListenOpen(pid, addr, false)
+}
+
 func (r *Registry) getOrCreateContainer(pid uint32) *Container {
 	if c := r.containersByPid[pid]; c != nil {
 		return c
@@ -339,6 +464,7 @@ func (r *Registry) getOrCreateContainer(pid uint32) *Container {
 	cg, err := proc.ReadCgroup(pid)
 	if err != nil {
 		if !common.IsNotExist(err) {
+			agentMetrics.containerLookupFailures.WithLabelValues(lookupCgroup).Inc()
 			klog.Warningln("failed to read proc cgroup:", err)
 		}
 		return nil
@@ -360,6 +486,7 @@ func (r *Registry) getOrCreateContainer(pid uint32) *Container {
 	}
 	md, err := getContainerMetadata(cg)
 	if err != nil {
+		agentMetrics.containerLookupFailures.WithLabelValues(lookupMetadata).Inc()
 		klog.Warningf("failed to get container metadata for pid %d -> %s: %s", pid, cg.Id, err)
 		return nil
 	}
@@ -384,22 +511,26 @@ func (r *Registry) getOrCreateContainer(pid uint32) *Container {
 
 	if c := r.containersById[id]; c != nil {
 		klog.Warningln("id conflict:", id)
+		c.lock.Lock()
 		if cg.CreatedAt().After(c.cgroup.CreatedAt()) {
 			c.cgroup = cg
 			c.metadata = md
 			c.runLogParser("")
 		}
+		c.lock.Unlock()
 		r.containersByPid[pid] = c
 		r.containersByCgroupId[cg.Id] = c
 		return c
 	}
 	c, err := NewContainer(id, cg, md, pid, r)
 	if err != nil {
+		agentMetrics.containerLookupFailures.WithLabelValues(lookupCreate).Inc()
 		klog.Warningf("failed to create container pid=%d cg=%s id=%s: %s", pid, cg.Id, id, err)
 		return nil
 	}
 	klog.InfoS("detected a new container", "pid", pid, "cg", cg.Id, "id", id, "app", c.appId)
 	if err := prometheus.WrapRegistererWith(prometheus.Labels{"container_id": string(id), "app_id": c.appId}, r.reg).Register(c); err != nil {
+		agentMetrics.containerLookupFailures.WithLabelValues(lookupRegister).Inc()
 		klog.Warningln("failed to register container:", err)
 		return nil
 	}
@@ -525,15 +656,14 @@ func calcId(cg *cgroup.Cgroup, md *ContainerMetadata) ContainerID {
 		}
 		return ContainerID(fmt.Sprintf("/swarm/%s/%s/%s", namespace, service, taskNameParts[1]))
 	}
-	if md.env != nil {
-		allocId := md.env["NOMAD_ALLOC_ID"]
-		group := md.env["NOMAD_GROUP_NAME"]
-		job := md.env["NOMAD_JOB_NAME"]
-		namespace := md.env["NOMAD_NAMESPACE"]
-		task := md.env["NOMAD_TASK_NAME"]
-		if allocId != "" && group != "" && job != "" && namespace != "" && task != "" {
-			return ContainerID(fmt.Sprintf("/nomad/%s/%s/%s/%s/%s", namespace, job, group, allocId, task))
+	nomad := make([]string, 0, len(nomadEnvKeys))
+	for _, k := range nomadEnvKeys {
+		if v := md.env[k]; v != "" {
+			nomad = append(nomad, v)
 		}
+	}
+	if len(nomad) == len(nomadEnvKeys) {
+		return ContainerID("/nomad/" + strings.Join(nomad, "/"))
 	}
 	if md.name == "" { // should be "pure" dockerd container here
 		klog.Warningln("empty dockerd container name for:", cg.ContainerId)
@@ -560,7 +690,7 @@ func getContainerMetadata(cg *cgroup.Cgroup) (*ContainerMetadata, error) {
 	}
 	var dockerdErr error
 	if dockerdClient != nil {
-		md, err := DockerdInspect(cg.ContainerId)
+		md, err := dockerdInspectFn(cg.ContainerId)
 		if err == nil {
 			return md, nil
 		}
