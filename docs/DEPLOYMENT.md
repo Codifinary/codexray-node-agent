@@ -43,8 +43,8 @@ Nothing here deploys automatically. Every step is run by an operator and can be 
      patterns in the env var form must be separated by newlines, which an env file can't hold on
      one line.
    - Caps bound even a valid list: `MAX_MONITORED_CONTAINERS` (default 250) and
-     `MAX_SERIES_PER_SCRAPE` (default 20000; whole containers are dropped, node series always
-     kept). Both are counted in `node_agent_dropped_total{component="containers"|"metrics",
+     `MAX_SERIES_PER_SCRAPE` (default 20000; the newest containers are dropped whole, node series
+     and the containers monitored longest are kept). Both are counted in `node_agent_dropped_total{component="containers"|"metrics",
      reason="cap"|"series_cap"}`.
 
 6. **Turn off eBPF L7 for apps that report through OpenTelemetry.** Set
