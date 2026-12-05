@@ -104,18 +104,10 @@ jobs:
             -t ${{ env.GHCR_REGISTRY }}:${{ env.IMAGE_TAG }} \
             -f Dockerfile .
 
-      # Build Docker Image (with GPU)
-      - name: Build Docker Image (with GPU)
-        run: |
-          docker build --build-arg VERSION="${{ env.VERSION }}" --build-arg BUILD_GPU=true \
-            -t ${{ env.GHCR_REGISTRY }}-gpu:${{ env.IMAGE_TAG }} \
-            -f Dockerfile .
-
       # Push Docker Images to GHCR
       - name: Push Docker Images to GHCR
         run: |
           docker push ${{ env.GHCR_REGISTRY }}:${{ env.IMAGE_TAG }}
-          docker push ${{ env.GHCR_REGISTRY }}-gpu:${{ env.IMAGE_TAG }}
 
       # Archive binaries with commit tag
       - name: Archive binary (without GPU) with commit tag
