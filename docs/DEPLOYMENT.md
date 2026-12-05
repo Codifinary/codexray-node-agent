@@ -22,20 +22,37 @@ Nothing here deploys automatically. Every step is run by an operator and can be 
    the key was an argument, **rotate the key**.
 4. Build and push the new images from the release commits, using the regular images rather
    than the `-debug` variants.
-5. **Set the container allowlist.** Since v1.4.0 the agent exits at startup without
-   `--container-allowlist` / `CONTAINER_ALLOWLIST`. The patterns are regexes on the agent's
-   container ID (`/k8s/<namespace>/<pod>/<container>`, `/k8s-cronjob/<namespace>/<job>/<container>`,
-   `/system.slice/<unit>`, `/docker/<name>`), not on the kubepods cgroup path. `*` is rejected.
-   - Kubernetes: one `--container-allowlist=` argument per pattern. The shipped manifests cover
-     every pod, CronJob pods included (`^/k8s(-cronjob)?/`), plus the kubelet and container
-     runtime services; narrow them to the namespaces you monitor, e.g.
-     `^/k8s(-cronjob)?/<namespace>/`.
-   - systemd hosts: `install.sh` refuses to install without it. Give one regex and use
-     alternation for several services, e.g.
-     `CONTAINER_ALLOWLIST='^/system.slice/(nginx|postgresql)[.]service$'`. Use `[.]` rather than
-     a backslash, which the installer's env handling strips. Several patterns in the env var form
-     must be separated by newlines, which an env file can't hold on one line.
-   - If the running agent has no allowlist, add one in the same rollout as the upgrade.
+5. **Set the container allowlist.** Without `--container-allowlist` / `CONTAINER_ALLOWLIST`,
+   with an invalid pattern, or with a pattern that admits every workload, the agent runs in
+   **node-only mode**: node metrics flow, no container metrics, logs, traces or profiles, and the
+   eBPF tracer is not loaded. It logs `NODE-ONLY MODE` with the reason and reports
+   `node_agent_feature_enabled{feature="containers"} 0`. It never exits over the allowlist.
+   The patterns are regexes on the agent's container ID (`/k8s/<namespace>/<pod>/<container>`,
+   `/k8s-cronjob/<namespace>/<job>/<container>`, `/system.slice/<unit>`, `/docker/<name>`), not
+   on the kubepods cgroup path.
+   - A pattern is a catch-all when it matches a made-up ID no real workload has, such as
+     `/k8s/zz-probe-ns-8f3a/zz-probe-pod-8f3a/zz-probe` or `/system.slice/zz-probe-8f3a.service`.
+     So `.*`, `^/`, `^/k8s/`, `^/k8s(-cronjob)?/` and `^/system\.slice/.*` all mean node-only mode.
+     Name the namespaces or units instead, e.g. `^/k8s(-cronjob)?/(prod|payments)/`.
+   - Kubernetes: one `--container-allowlist=` argument per pattern. The shipped manifests have a
+     placeholder, `^/k8s(-cronjob)?/(namespace-a|namespace-b)/`, plus the kubelet and container
+     runtime services; replace the namespaces.
+   - systemd hosts: `install.sh` warns when it is missing. Give one regex and use alternation for
+     several services, e.g. `CONTAINER_ALLOWLIST='^/system.slice/(nginx|postgresql)[.]service$'`.
+     Use `[.]` rather than a backslash, which the installer's env handling strips. Several
+     patterns in the env var form must be separated by newlines, which an env file can't hold on
+     one line.
+   - Caps bound even a valid list: `MAX_MONITORED_CONTAINERS` (default 250) and
+     `MAX_SERIES_PER_SCRAPE` (default 20000; whole containers are dropped, node series always
+     kept). Both are counted in `node_agent_dropped_total{component="containers"|"metrics",
+     reason="cap"|"series_cap"}`.
+
+6. **Turn off eBPF L7 for apps that report through OpenTelemetry.** Set
+   `CODEXRAY_EBPF_L7=disabled` in the app's own environment (it takes effect when the app
+   restarts), or list its container IDs in `--l7-disabled-containers` / `L7_DISABLED_CONTAINERS`
+   (needs an agent restart). The app's outgoing eBPF L7 metrics and traces stop; its TCP metrics,
+   and the L7 metrics its callers record for calls into it, stay. Each such container reports
+   `container_ebpf_l7_disabled 1`.
 
 ## 1. Canary: one failing worker
 

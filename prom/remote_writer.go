@@ -42,8 +42,9 @@ type Agent struct {
 
 	httpClient http.Client
 
-	spoolDir     string
-	maxSpoolSize int64
+	spoolDir        string
+	maxSpoolSize    int64
+	seriesCapLogged bool
 }
 
 // SeriesSource supplies transient application metrics that must be committed
@@ -213,6 +214,14 @@ func (a *Agent) scrape() error {
 		mfsByName[mf.GetName()] = mf
 	}
 	wr := buildWriteRequest(mfs, timestamp, a.labels)
+	if dropped, containers := capContainerSeries(wr, *flags.MaxSeriesPerScrape); dropped > 0 {
+		diag.DroppedTotal.WithLabelValues("metrics", "series_cap").Add(float64(dropped))
+		if !a.seriesCapLogged {
+			a.seriesCapLogged = true
+			klog.Warningf("--max-series-per-scrape=%d reached: dropped %d series of %d containers this scrape (node series kept); narrow the allowlist or raise the cap",
+				*flags.MaxSeriesPerScrape, dropped, containers)
+		}
+	}
 	type sourceSnapshot struct {
 		source SeriesSource
 		count  int
@@ -455,4 +464,58 @@ func addTimeseries(wr *prompb.WriteRequest, m *dto.Metric, labels map[string]str
 			Labels:  makeLabels(labels, "_count", ""),
 		})
 	}
+}
+
+// capContainerSeries keeps wr within max series. Node and agent series (no container_id)
+// are always kept; containers are kept whole, in container_id order so the same ones
+// stay from scrape to scrape, until the budget runs out. It returns the number of series
+// and containers dropped. max <= 0 disables the cap.
+func capContainerSeries(wr *prompb.WriteRequest, max int) (int, int) {
+	if max <= 0 || len(wr.Timeseries) <= max {
+		return 0, 0
+	}
+	perContainer := map[string]int{}
+	nodeSeries := 0
+	for i := range wr.Timeseries {
+		if id := containerIdOf(&wr.Timeseries[i]); id != "" {
+			perContainer[id]++
+		} else {
+			nodeSeries++
+		}
+	}
+	ids := make([]string, 0, len(perContainer))
+	for id := range perContainer {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	budget := max - nodeSeries
+	keep := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if perContainer[id] <= budget {
+			keep[id] = true
+			budget -= perContainer[id]
+		} else {
+			budget = 0 // keep the order stable: no smaller container jumps the queue
+		}
+	}
+	kept := wr.Timeseries[:0]
+	dropped := 0
+	for _, ts := range wr.Timeseries {
+		if id := containerIdOf(&ts); id == "" || keep[id] {
+			kept = append(kept, ts)
+		} else {
+			dropped++
+		}
+	}
+	wr.Timeseries = kept
+	return dropped, len(ids) - len(keep)
+}
+
+func containerIdOf(ts *prompb.TimeSeries) string {
+	for _, l := range ts.Labels {
+		if l.Name == "container_id" {
+			return l.Value
+		}
+	}
+	return ""
 }

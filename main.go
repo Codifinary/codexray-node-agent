@@ -171,6 +171,17 @@ func main() {
 		MaxSampleLen: *flags.MaxLabelLength, // the exported sample label is truncated to this anyway
 	}
 
+	nodeOnly := common.ContainerFilter.NodeOnly()
+	if nodeOnly {
+		// Node-only mode: no container data, so nothing that only serves containers runs,
+		// including the eBPF tracer (changing the allowlist needs a restart anyway).
+		flags.Telemetry.ContainerResourceMetrics = false
+		flags.Telemetry.L7Metrics = false
+		flags.Telemetry.L7Traces = false
+		flags.Telemetry.LogCollection = false
+		flags.Telemetry.LogParsing = false
+		flags.Telemetry.Profiling = false
+	}
 	tm := flags.Telemetry
 	klog.Infof("telemetry: node_metrics=%t container_resource_metrics=%t l7_metrics=%t l7_traces=%t log_collection=%t log_parsing=%t profiling=%t",
 		tm.NodeMetrics, tm.ContainerResourceMetrics, tm.L7Metrics, tm.L7Traces, tm.LogCollection, tm.LogParsing, tm.Profiling)
@@ -200,7 +211,7 @@ func main() {
 		"node_metrics": tm.NodeMetrics, "container_resource_metrics": tm.ContainerResourceMetrics,
 		"ebpf_l7_metrics": tm.L7Metrics, "ebpf_l7_traces": tm.L7Traces,
 		"container_log_collection": tm.LogCollection, "container_log_parsing": tm.LogParsing,
-		"profiling": tm.Profiling,
+		"profiling": tm.Profiling, "containers": !nodeOnly,
 	} {
 		diag.SetFeature(name, enabled)
 	}
@@ -234,11 +245,15 @@ func main() {
 	} else {
 		klog.Infoln("profiling disabled")
 	}
-	cr, err := containers.NewRegistry(registerer, processInfoCh, gpuCollector.ProcessUsageSampleCh)
-	if err != nil {
-		klog.Exitln(err)
+	if nodeOnly {
+		klog.Warningln("node-only mode: container registry and eBPF tracer not started;", common.NodeOnlyReason)
+	} else {
+		cr, err := containers.NewRegistry(registerer, processInfoCh, gpuCollector.ProcessUsageSampleCh)
+		if err != nil {
+			klog.Exitln(err)
+		}
+		defer cr.Close()
 	}
-	defer cr.Close()
 
 	profiling.Start()
 	defer profiling.Stop()

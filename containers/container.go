@@ -192,8 +192,10 @@ type Container struct {
 	// are counted as ignored instead of being deferred and then reported as unmatched.
 	ignoredConnections map[pidFdTs]*ignoredConnection
 
-	l7Stats  L7Stats
-	dnsStats *L7Metrics
+	l7Stats L7Stats
+	// l7DisabledByConfig: --l7-disabled-containers matches this container.
+	l7DisabledByConfig bool
+	dnsStats           *L7Metrics
 	// dnsDomains holds the domain label values seen by this container, for DNS_MAX_DOMAINS_PER_CONTAINER.
 	dnsDomains        map[string]struct{}
 	dnsOverflowLogged bool
@@ -250,6 +252,7 @@ func NewContainer(id ContainerID, cg *cgroup.Cgroup, md *ContainerMetadata, pid 
 		connectionsByPidFd:       map[PidFd]*ActiveConnection{},
 		replacedConnections:      map[pidFdTs]*ActiveConnection{},
 		l7Stats:                  L7Stats{},
+		l7DisabledByConfig:       common.L7DisabledByConfig(cid),
 		dnsStats:                 &L7Metrics{},
 		dnsDomains:               map[string]struct{}{},
 
@@ -429,6 +432,10 @@ func (c *Container) Collect(ch chan<- prometheus.Metric) {
 	}
 
 	ch <- counter(metrics.Restarts, float64(c.restarts))
+
+	if c.l7Disabled() {
+		ch <- gauge(metrics.L7Disabled, 1)
+	}
 
 	if c.oomKills > 0 {
 		ch <- counter(metrics.OOMKills, float64(c.oomKills))
@@ -1095,8 +1102,32 @@ func (c *Container) expirePendingL7(now time.Time) {
 	}
 }
 
+// l7Disabled reports whether eBPF L7 is off for the container: by
+// --l7-disabled-containers, or by CODEXRAY_EBPF_L7=disabled on any of its processes.
+// c.lock must be held.
+func (c *Container) l7Disabled() bool {
+	if c.l7DisabledByConfig {
+		return true
+	}
+	for _, p := range c.processes {
+		if p.Flags.EbpfL7Disabled {
+			return true
+		}
+	}
+	return false
+}
+
 // observeL7 records metrics and traces for an L7 event on conn. c.lock must be held.
 func (c *Container) observeL7(conn *ActiveConnection, r *l7.RequestData) {
+	if c.l7Disabled() {
+		// The app reports its calls through OpenTelemetry. L7 is recorded on the calling
+		// side, so this drops only the container's outgoing calls; callers still record
+		// their calls into it, and TCP metrics (service-map edges) are unaffected.
+		if len(c.l7Stats) > 0 {
+			c.l7Stats = L7Stats{} // stop exporting series from before the switch
+		}
+		return
+	}
 	var stats *L7Metrics // nil-safe: observe is a no-op when L7 metrics are disabled
 	if flags.Telemetry.L7Metrics {
 		stats = c.l7Stats.get(r.Protocol, conn.DestinationKey.ForMetrics())

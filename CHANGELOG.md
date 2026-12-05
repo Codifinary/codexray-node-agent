@@ -6,7 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+- **Node-only mode replaces exiting over the container allowlist.** Without
+  `CONTAINER_ALLOWLIST`, with an invalid pattern, or with a catch-all pattern (`.*`, `^/k8s/`,
+  `^/k8s(-cronjob)?/`, `^/system\.slice/.*`, ...), the agent keeps running and sends node metrics
+  only: no container metrics, logs, traces or profiles, and the eBPF tracer is not loaded. A
+  pattern is a catch-all when it matches a made-up container ID no real workload has. The reason
+  is logged as `NODE-ONLY MODE` and `node_agent_feature_enabled{feature="containers"}` is `0`.
+  The shipped manifests use a placeholder allowlist to fill in, and `install.sh` warns instead of
+  refusing.
+
 ### Added
+- **Caps per agent**: `MAX_MONITORED_CONTAINERS` (default `250`) and `MAX_SERIES_PER_SCRAPE`
+  (default `20000`; whole containers are dropped in container ID order, node series are always
+  kept). Counted in `node_agent_dropped_total{component="containers",reason="cap"}` and
+  `{component="metrics",reason="series_cap"}`.
+- **Per-app eBPF L7 switch** for apps that report through OpenTelemetry:
+  `CODEXRAY_EBPF_L7=disabled` in the app's environment, or `L7_DISABLED_CONTAINERS` (regexes on
+  container IDs) in the agent's. The container's outgoing L7 metrics and eBPF traces stop; TCP
+  metrics and the calls its callers record stay. New gauge `container_ebpf_l7_disabled`.
 - **Log level filter for exported logs** (`CONTAINER_LOG_MIN_LEVEL`, default `all`): with log
   collection on, export only lines at or above `debug`, `info`, `warning`, `error` or `critical`.
   `warning` exports warning, error and critical lines. Lines whose level cannot be detected are

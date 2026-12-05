@@ -58,6 +58,7 @@ type Registry struct {
 	containersByCgroupId   map[string]*Container
 	containersByPid        map[uint32]*Container
 	containersByPidIgnored map[uint32]*time.Time
+	containerCapLogged     bool
 	ip2fqdn                map[netaddr.IP]*common.Domain
 	ip2fqdnLock            sync.RWMutex
 
@@ -426,6 +427,18 @@ func (r *Registry) getOrCreateContainer(pid uint32) *Container {
 		r.containersByPid[pid] = c
 		r.containersByCgroupId[cg.Id] = c
 		return c
+	}
+	if max := *flags.MaxMonitoredContainers; max > 0 && len(r.containersById) >= max {
+		// The cap bounds even a valid allowlist. The pid is retried after
+		// IgnoredContainersCacheTTL, so the container is picked up once others go away.
+		diag.DroppedTotal.WithLabelValues("containers", "cap").Inc()
+		if !r.containerCapLogged {
+			r.containerCapLogged = true
+			klog.Warningf("--max-monitored-containers=%d reached: %s and other new containers are not monitored; narrow the allowlist or raise the cap", max, id)
+		}
+		t := time.Now()
+		r.containersByPidIgnored[pid] = &t
+		return nil
 	}
 	c, err := NewContainer(id, cg, md, pid, r)
 	if err != nil {
