@@ -35,7 +35,11 @@ type Process struct {
 	Pid       uint32
 	StartedAt time.Time
 
-	Flags proc.Flags
+	// Flags holds the CODEXRAY_* switches from the process environment. Read them
+	// through flags(): the first read can predate the process's exec (see flags).
+	Flags        proc.Flags
+	flagsLock    sync.Mutex
+	flagsSettled bool
 
 	netNsId string
 
@@ -68,6 +72,26 @@ func NewProcess(pid uint32, stats *taskstats.Stats, tracer *ebpftracer.Tracer) *
 	diag.ProcessesActive.Inc()
 	go p.instrument(tracer)
 	return p
+}
+
+// flagsSettleAfter is how long after its start a process's environment is
+// taken as final. A container's first process is forked by the runtime and gets
+// the container's environment only at exec, a few milliseconds later; the
+// agent registers it at fork, so a read at registration sees the runtime's.
+const flagsSettleAfter = 5 * time.Second
+
+// flags returns the process's CODEXRAY_* switches, re-reading the environment
+// until the process is old enough for it to be final.
+func (p *Process) flags() proc.Flags {
+	p.flagsLock.Lock()
+	defer p.flagsLock.Unlock()
+	if !p.flagsSettled {
+		if f, err := proc.GetFlags(p.Pid); err == nil {
+			p.Flags = f
+		}
+		p.flagsSettled = time.Since(p.StartedAt) > flagsSettleAfter
+	}
+	return p.Flags
 }
 
 func (p *Process) NetNsId() string {

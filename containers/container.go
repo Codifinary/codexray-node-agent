@@ -1110,7 +1110,7 @@ func (c *Container) l7Disabled() bool {
 		return true
 	}
 	for _, p := range c.processes {
-		if p.Flags.EbpfL7Disabled {
+		if p.flags().EbpfL7Disabled {
 			return true
 		}
 	}
@@ -1135,7 +1135,7 @@ func (c *Container) observeL7(conn *ActiveConnection, r *l7.RequestData) {
 
 	ebpfTracesDisabled := !flags.Telemetry.L7Traces || (minAgeGatesLogsAndTraces() && c.youngerThanMinAge(time.Now()))
 	for _, p := range c.processes {
-		if p.Flags.EbpfTracesDisabled {
+		if p.flags().EbpfTracesDisabled {
 			ebpfTracesDisabled = true
 			break
 		}
@@ -1455,7 +1455,7 @@ func (c *Container) runLogParser(logPath string) {
 	}
 
 	for _, p := range c.processes {
-		if p.Flags.LogMonitoringDisabled {
+		if p.flags().LogMonitoringDisabled {
 			klog.InfoS("skipping log monitoring due to CODEXRAY_LOG_MONITORING=disabled", "cg", c.cgroup.Id)
 			return
 		}

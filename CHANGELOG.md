@@ -27,6 +27,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   container IDs) in the agent's. The container's outgoing L7 metrics and eBPF traces stop; TCP
   metrics and the calls its callers record stay. New gauge `container_ebpf_l7_disabled`.
 
+### Fixed
+
+- `CODEXRAY_*` switches (`CODEXRAY_EBPF_L7`, `CODEXRAY_EBPF_TRACES`, `CODEXRAY_LOG_MONITORING`,
+  `CODEXRAY_EBPF_PROFILING`) are honoured for containers started after the agent. The agent read
+  them when a process was forked, before exec gave a container's first process its environment;
+  it now re-reads them for the first seconds of the process's life.
+
 ### Removed
 - The agent's own Go runtime, process and promhttp metrics (`go_*`, `process_*`, `promhttp_*`,
   about 50 series per agent) are no longer sent to the collector. They stay on the local

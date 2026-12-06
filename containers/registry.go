@@ -337,7 +337,7 @@ func (r *Registry) handoffProcess(c *Container, p *Process) {
 	// Never block the event loop on the profiler: a stalled handoff used to
 	// back up every eBPF event (and, through Collect, every scrape).
 	select {
-	case r.processInfoCh <- ProcessInfo{Pid: p.Pid, ContainerId: c.id, StartedAt: p.StartedAt, Flags: p.Flags}:
+	case r.processInfoCh <- ProcessInfo{Pid: p.Pid, ContainerId: c.id, StartedAt: p.StartedAt, Flags: p.flags()}:
 	default:
 		diag.DroppedTotal.WithLabelValues("profiling", "process_handoff_queue_full").Inc()
 	}
