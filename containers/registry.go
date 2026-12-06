@@ -59,6 +59,7 @@ type Registry struct {
 	containersByPid        map[uint32]*Container
 	containersByPidIgnored map[uint32]*time.Time
 	containerCapLogged     bool
+	capped                 cappedContainers
 	ip2fqdn                map[netaddr.IP]*common.Domain
 	ip2fqdnLock            sync.RWMutex
 
@@ -186,6 +187,7 @@ func (r *Registry) handleEvents(ch <-chan ebpftracer.Event) {
 				}
 			}
 			r.containersByPidIgnored = map[uint32]*time.Time{}
+			r.capped.prune(now.Add(-2 * gcInterval))
 			activeIPs := map[netaddr.IP]struct{}{}
 			for id, c := range r.containersById {
 				for dst := range c.lastConnectionAttempts {
@@ -431,7 +433,9 @@ func (r *Registry) getOrCreateContainer(pid uint32) *Container {
 	if max := *flags.MaxMonitoredContainers; max > 0 && len(r.containersById) >= max {
 		// The cap bounds even a valid allowlist. The pid is retried after
 		// IgnoredContainersCacheTTL, so the container is picked up once others go away.
-		diag.DroppedTotal.WithLabelValues("containers", "cap").Inc()
+		if r.capped.add(id, time.Now()) {
+			diag.DroppedTotal.WithLabelValues("containers", "cap").Inc()
+		}
 		if !r.containerCapLogged {
 			r.containerCapLogged = true
 			klog.Warningf("--max-monitored-containers=%d reached: %s and other new containers are not monitored; narrow the allowlist or raise the cap", max, id)
@@ -445,6 +449,7 @@ func (r *Registry) getOrCreateContainer(pid uint32) *Container {
 		klog.Warningf("failed to create container pid=%d cg=%s id=%s: %s", pid, cg.Id, id, err)
 		return nil
 	}
+	r.capped.forget(id)
 	klog.InfoS("detected a new container", "pid", pid, "cg", cg.Id, "id", id, "app", c.appId)
 	if err := prometheus.WrapRegistererWith(prometheus.Labels{"container_id": string(id), "app_id": c.appId}, r.reg).Register(c); err != nil {
 		klog.Warningln("failed to register container:", err)

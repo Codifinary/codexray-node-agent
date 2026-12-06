@@ -502,6 +502,9 @@ func newSeriesCap() *seriesCap {
 // apply trims wr in place and returns the number of series and containers dropped.
 // max <= 0 disables the cap.
 func (c *seriesCap) apply(wr *prompb.WriteRequest, max int) (int, int) {
+	if max <= 0 { // no cap: nothing to track
+		return 0, 0
+	}
 	c.scrape++
 	perContainer := map[string]int{}
 	nodeSeries := 0
@@ -523,7 +526,7 @@ func (c *seriesCap) apply(wr *prompb.WriteRequest, max int) (int, int) {
 			delete(c.firstSeen, id)
 		}
 	}
-	if max <= 0 || len(wr.Timeseries) <= max {
+	if len(wr.Timeseries) <= max {
 		return 0, 0
 	}
 	ids := make([]string, 0, len(perContainer))

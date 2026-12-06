@@ -44,13 +44,14 @@ Nothing here deploys automatically. Every step is run by an operator and can be 
      one line.
    - Caps bound even a valid list: `MAX_MONITORED_CONTAINERS` (default 250) and
      `MAX_SERIES_PER_SCRAPE` (default 20000; the newest containers are dropped whole, node series
-     and the containers monitored longest are kept). Both are counted in `node_agent_dropped_total{component="containers"|"metrics",
-     reason="cap"|"series_cap"}`.
+     and the containers monitored longest are kept). Drops are counted in
+     `node_agent_dropped_total`: `{component="containers",reason="cap"}` once per container turned
+     away, `{component="metrics",reason="series_cap"}` per series dropped.
 
 6. **Turn off eBPF L7 for apps that report through OpenTelemetry.** Set
    `CODEXRAY_EBPF_L7=disabled` in the app's own environment (it takes effect when the app
    restarts), or list its container IDs in `--l7-disabled-containers` / `L7_DISABLED_CONTAINERS`
-   (needs an agent restart). The app's outgoing eBPF L7 metrics and traces stop; its TCP metrics,
+   (needs an agent restart). The app's outgoing eBPF L7 metrics and traces stop; its TCP and DNS metrics,
    and the L7 metrics its callers record for calls into it, stay. Each such container reports
    `container_ebpf_l7_disabled 1`.
 

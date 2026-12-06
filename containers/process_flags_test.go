@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/codifinary/codexray-node-agent/proc"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -36,7 +37,7 @@ func TestProcessFlagsRereadAfterExec(t *testing.T) {
 	f := p.flags()
 	assert.True(t, f.EbpfL7Disabled)
 	assert.True(t, f.EbpfTracesDisabled)
-	assert.False(t, p.flagsSettled, "a young process is read again next time")
+	assert.False(t, p.envSettled, "a young process is read again later")
 }
 
 func TestProcessFlagsSettle(t *testing.T) {
@@ -44,7 +45,7 @@ func TestProcessFlagsSettle(t *testing.T) {
 	p := &Process{Pid: uint32(cmd.Process.Pid), StartedAt: time.Now().Add(-time.Minute)}
 
 	assert.True(t, p.flags().EbpfL7Disabled)
-	assert.True(t, p.flagsSettled)
+	assert.True(t, p.envSettled)
 
 	// Settled: the environment is not read again, so a gone process keeps its flags.
 	_ = cmd.Process.Kill()
@@ -57,6 +58,40 @@ func TestProcessFlagsUnreadableKeepsLast(t *testing.T) {
 		t.Skip("reads /proc/<pid>/environ")
 	}
 	p := &Process{Pid: 1 << 30, StartedAt: time.Now()} // no such pid
-	p.Flags.EbpfL7Disabled = true
+	p.env.EbpfL7Disabled = true
 	assert.True(t, p.flags().EbpfL7Disabled)
+}
+
+func TestProcessFlagsRereadRateLimited(t *testing.T) {
+	with := startWithEnv(t, "CODEXRAY_EBPF_L7=disabled")
+	without := startWithEnv(t)
+	p := &Process{Pid: uint32(with.Process.Pid), StartedAt: time.Now()}
+	assert.True(t, p.flags().EbpfL7Disabled)
+
+	// Within flagsRereadInterval the environment is not read again
+	// (flags runs per L7 event): pointing at another process changes nothing yet.
+	p.Pid = uint32(without.Process.Pid)
+	assert.True(t, p.flags().EbpfL7Disabled)
+
+	p.envReadAt = time.Now().Add(-flagsRereadInterval)
+	assert.False(t, p.flags().EbpfL7Disabled)
+}
+
+func TestContainerProcessFlagsAnyProcess(t *testing.T) {
+	settled := func(f proc.Flags) *Process { return &Process{env: f, envSettled: true} }
+	c := &Container{processes: map[uint32]*Process{
+		1: settled(proc.Flags{}),
+		2: settled(proc.Flags{EbpfL7Disabled: true}),
+		3: settled(proc.Flags{LogMonitoringDisabled: true}),
+	}}
+	f := c.processFlags()
+	assert.True(t, f.EbpfL7Disabled)
+	assert.True(t, f.LogMonitoringDisabled)
+	assert.False(t, f.EbpfTracesDisabled)
+	assert.True(t, c.l7Disabled(f))
+
+	c = &Container{processes: map[uint32]*Process{1: settled(proc.Flags{})}}
+	assert.False(t, c.l7Disabled(c.processFlags()))
+	c.l7DisabledByConfig = true
+	assert.True(t, c.l7Disabled(c.processFlags()), "--l7-disabled-containers alone switches it off")
 }

@@ -247,6 +247,12 @@ func main() {
 	}
 	if nodeOnly {
 		klog.Warningln("node-only mode: container registry and eBPF tracer not started;", common.NodeOnlyReason)
+		// The registry reads the GPU collector's per-process samples; without it the
+		// poller would block once the channel's buffer fills.
+		go func() {
+			for range gpuCollector.ProcessUsageSampleCh {
+			}
+		}()
 	} else {
 		cr, err := containers.NewRegistry(registerer, processInfoCh, gpuCollector.ProcessUsageSampleCh)
 		if err != nil {
