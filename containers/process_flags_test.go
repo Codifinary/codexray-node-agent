@@ -4,6 +4,7 @@
 package containers
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"runtime"
@@ -25,6 +26,13 @@ func startWithEnv(t *testing.T, env ...string) *exec.Cmd {
 	cmd.Env = append(os.Environ(), env...)
 	require.NoError(t, cmd.Start())
 	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	// Start returns once exec has released the parent, but the kernel sets the new
+	// environment's bounds a moment later; until then /proc/<pid>/environ reads empty.
+	environ := fmt.Sprintf("/proc/%d/environ", cmd.Process.Pid)
+	require.Eventually(t, func() bool {
+		b, err := os.ReadFile(environ)
+		return err == nil && len(b) > 0
+	}, 2*time.Second, time.Millisecond, "child environment never became readable")
 	return cmd
 }
 
