@@ -4,7 +4,31 @@ All notable changes to the Codexray Node Agent are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.7.0] — 2026-12-08
+
+OOM stabilization, node-only mode, per-agent caps, a per-app eBPF L7 switch for apps that report
+through OpenTelemetry, a log level filter, and node filesystem metrics (PRs #52 and #66). The root
+cause analysis of the OOM kills is in [docs/RCA-NODE-AGENT-OOM.md](docs/RCA-NODE-AGENT-OOM.md);
+they are **not** declared fixed until the soak/canary criteria in
+[docs/SOAK-TEST.md](docs/SOAK-TEST.md) pass. On the DR cluster (4 nodes) this build ran 8 h with
+no restarts at about 310 MiB per agent.
+
+### Upgrade first
+- **Set `CONTAINER_ALLOWLIST` to named workloads before upgrading, or the agent monitors no
+  containers.** Without an allowlist, or with only catch-all patterns such as `.*`, `^/k8s/.*`,
+  `^/k8s(-cronjob)?/` or `^/system\.slice/.*`, 1.7.0 runs in node-only mode: node metrics only,
+  no container metrics, logs, traces or profiles. 1.5.0 and 1.6.x monitored every container
+  without an allowlist. Example: `^/k8s/(prod|payments)/`. Check for `NODE-ONLY MODE` in the
+  agent log or `node_agent_feature_enabled{feature="containers"} == 0` after the rollout.
+- **`SCRAPE_INTERVAL` defaults to `20s`** (was `15s`). Set `SCRAPE_INTERVAL=15s` to keep the
+  old rate.
+- **At most 250 containers and 20,000 series per scrape** by default (`MAX_MONITORED_CONTAINERS`,
+  `MAX_SERIES_PER_SCRAPE`); raise them on larger nodes.
+- **pprof is no longer reachable on `--listen`.** Use `kubectl port-forward <pod> 10302` (the pod
+  uses hostNetwork, so the listener is on the node's loopback) or set `PPROF_LISTEN` together
+  with `PPROF_AUTH_TOKEN`.
+- With systemd and L7, traces and logs on, give the agent at least `1G` (`--memory-max`): under
+  400M it is OOM-killed at startup.
 
 ### Changed
 - **Node-only mode replaces exiting over the container allowlist.** Without
@@ -15,6 +39,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   is logged as `NODE-ONLY MODE` and `node_agent_feature_enabled{feature="containers"}` is `0`.
   The shipped manifests use a placeholder allowlist to fill in, and `install.sh` warns instead of
   refusing.
+- **Container allowlist in the manifests and installer.** The manifests use a placeholder
+  allowlist to fill in and `install.sh` warns when none is set. See docs/DEPLOYMENT.md, step 5.
+- **`SCRAPE_INTERVAL` now defaults to `20s`** (was `15s`): the agent gathers and sends its metrics
+  every 20 s. Set `SCRAPE_INTERVAL=15s` to keep the old rate.
+- **`MIN_CONTAINER_AGE`** behavior is now explicit: it gates metrics only (unchanged);
+  `MIN_CONTAINER_AGE_APPLIES_TO=all` also drops logs and traces of young containers.
 
 ### Added
 - **Caps per agent**: `MAX_MONITORED_CONTAINERS` (default `250`) and `MAX_SERIES_PER_SCRAPE`
@@ -26,7 +56,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `CODEXRAY_EBPF_L7=disabled` in the app's environment, or `L7_DISABLED_CONTAINERS` (regexes on
   container IDs) in the agent's. The container's outgoing L7 metrics and eBPF traces stop; TCP and
   DNS metrics and the calls its callers record stay. New gauge `container_ebpf_l7_disabled`.
-
 - **Log level filter for exported logs** (`CONTAINER_LOG_MIN_LEVEL`, default `all`): with log
   collection on, export only lines at or above `debug`, `info`, `warning`, `error` or `critical`.
   `warning` exports warning, error and critical lines. Lines whose level cannot be detected are
@@ -39,6 +68,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   error span and every span longer than `TRACES_SLOW_THRESHOLD` (default `500ms`) and samples the
   rest at `TRACES_SAMPLING`. Decisions are counted in
   `node_agent_traces_sampling_decisions_total{decision,reason}`.
+- **Telemetry settings:** `NODE_METRICS_ENABLED`, `CONTAINER_RESOURCE_METRICS_ENABLED`,
+  `EBPF_L7_METRICS_ENABLED`, `EBPF_L7_TRACES_ENABLED`, `CONTAINER_LOG_COLLECTION_ENABLED`,
+  `CONTAINER_LOG_PARSING_ENABLED`, `PROFILING_ENABLED`. Legacy `DISABLE_L7_TRACING` and
+  `DISABLE_LOG_PARSING` keep their meaning (L7 metrics and traces off; log collection and parsing
+  off) unless a new setting is set explicitly. Every category stays on by default, as before. See [docs/FEATURE-FLAGS.md](docs/FEATURE-FLAGS.md).
+- **Self-observability:** Go runtime/process/cgroup-memory collectors and `node_agent_*`
+  health metrics (active containers/processes/uprobes/log parsers, queue depth, perf lost
+  samples, drops, export failures, profiling, spool size, feature state).
+- **Diagnostics:** optional memory watchdog (`MEMORY_WATCHDOG_THRESHOLD[_RATIO]`), optional Go
+  soft memory limit (`GO_MEMORY_LIMIT_RATIO`), and pprof on a separate listener with optional
+  bearer token.
+- **Node metrics:** `node_filesystem_*` (capacity, available, free, inodes, read-only; bind
+  mounts de-duplicated; configurable exclusions; `NODE_FS_MAX_MOUNTS`), labelled
+  `mountpoint`, `device`, `fstype` like node-exporter, and `node_load1` / `node_load5` /
+  `node_load15`. On hosts that also run Codexray's node-exporter, run only one of the two for node
+  metrics: the backend currently shows load twice for such a node.
+- Soak-test workloads and scripts (`scripts/soak/`), deployment/canary/rollback guide.
+- `L7_ACTUAL_DESTINATION` (`keep`), `L7_LATENCY_BUCKETS`, `DNS_MAX_DOMAINS_PER_CONTAINER` (500).
+- Boolean flags accept `--flag=false` / `--flag=true`.
+- Startup warnings for an `EPHEMERAL_PORT_RANGE` that covers service ports and an error for a
+  `CGROUPFS_ROOT` that is not a cgroup filesystem.
 - **systemd installer (`install.sh`)**:
   - `--binary PATH` installs a local binary.
   - `--memory-max` sets the service's `MemoryMax`, default `2G`, with `MemorySwapMax=0`.
@@ -51,6 +101,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The agent's own Go runtime, process and promhttp metrics (`go_*`, `process_*`, `promhttp_*`,
   about 50 series per agent) are no longer sent to the collector. They stay on the local
   `/metrics` endpoint; `node_agent_*` reports the agent's memory and CPU.
+
 ### Fixed
 - **`CODEXRAY_*` switches on containers started after the agent.** The agent registers a
   container's first process at fork and read its switches then, before exec gave it the
@@ -64,29 +115,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Events that arrive early are held for up to 5 s (at most 1000 per container) and replayed when the connection opens.
   - Measured on a host with HTTP/1.0 traffic, one connection per request: 2xx capture went from about 5% to about 95% over a 3-minute window, and the remaining gap is within the load generator's 10 s count granularity. Slow-span capture now equals error capture, and 0 events were left unmatched.
   - New metric: `node_agent_l7_events_connection_match_total{result="current|matched_replaced|matched_deferred|unmatched"}`.
-
-### Changed (breaking default)
-- **Container allowlist in the manifests and installer.** `--container-allowlist` was required in
-  1.4.0/1.4.1 (optional again in 1.5.0), but the manifests and `install.sh` did not set it, so
-  those agents exited at startup. The manifests and `install.sh` now ask for one; without it the
-  agent runs in node-only mode (see the first entry under Changed). See docs/DEPLOYMENT.md, step 5.
-- **`SCRAPE_INTERVAL` now defaults to `20s`** (was `15s`): the agent gathers and sends its metrics
-  every 20 s. Set `SCRAPE_INTERVAL=15s` to keep the old rate.
-- **`MIN_CONTAINER_AGE`** behavior is now explicit: it gates metrics only (unchanged);
-  `MIN_CONTAINER_AGE_APPLIES_TO=all` also drops logs and traces of young containers.
-
-### Added (cardinality and guard rails)
-- `L7_ACTUAL_DESTINATION` (`keep`), `L7_LATENCY_BUCKETS`, `DNS_MAX_DOMAINS_PER_CONTAINER` (500).
-- Boolean flags accept `--flag=false` / `--flag=true`.
-- Startup warnings for an `EPHEMERAL_PORT_RANGE` that covers service ports and an error for a
-  `CGROUPFS_ROOT` that is not a cgroup filesystem.
-
-Stabilization for the repeated OOM kills, independent telemetry controls, and node
-filesystem metrics. The root cause analysis is in
-[docs/RCA-NODE-AGENT-OOM.md](docs/RCA-NODE-AGENT-OOM.md); the OOMs are **not** declared fixed
-until the soak/canary criteria in [docs/SOAK-TEST.md](docs/SOAK-TEST.md) pass.
-
-### Fixed
 - **Profiler perf maps:** JIT perf maps (JVM/Node.js) were rewritten and fully re-parsed every
   minute for every profiled process. Unchanged maps are now reused, maps above
   `PROFILING_MAX_PERFMAP_SIZE` (64MB) are skipped, and `PROFILING_JVM_PERFMAP_DUMP_INTERVAL`
@@ -109,25 +137,6 @@ until the soak/canary criteria in [docs/SOAK-TEST.md](docs/SOAK-TEST.md) pass.
   process counted).
 - **Security:** pprof moved off the metrics listener to `127.0.0.1:10302` and no longer serves
   `/debug/pprof/cmdline`, which exposed `--api-key` arguments.
-
-### Added
-- **Telemetry settings:** `NODE_METRICS_ENABLED`, `CONTAINER_RESOURCE_METRICS_ENABLED`,
-  `EBPF_L7_METRICS_ENABLED`, `EBPF_L7_TRACES_ENABLED`, `CONTAINER_LOG_COLLECTION_ENABLED`,
-  `CONTAINER_LOG_PARSING_ENABLED`, `PROFILING_ENABLED`. Legacy `DISABLE_L7_TRACING` and
-  `DISABLE_LOG_PARSING` keep their meaning (L7 metrics and traces off; log collection and parsing
-  off) unless a new setting is set explicitly. Every category stays on by default, as before. See [docs/FEATURE-FLAGS.md](docs/FEATURE-FLAGS.md).
-- **Self-observability:** Go runtime/process/cgroup-memory collectors and `node_agent_*`
-  health metrics (active containers/processes/uprobes/log parsers, queue depth, perf lost
-  samples, drops, export failures, profiling, spool size, feature state).
-- **Diagnostics:** optional memory watchdog (`MEMORY_WATCHDOG_THRESHOLD[_RATIO]`), optional Go
-  soft memory limit (`GO_MEMORY_LIMIT_RATIO`), and pprof on a separate listener with optional
-  bearer token.
-- **Node metrics:** `node_filesystem_*` (capacity, available, free, inodes, read-only; bind
-  mounts de-duplicated; configurable exclusions; `NODE_FS_MAX_MOUNTS`), labelled
-  `mountpoint`, `device`, `fstype` like node-exporter, and `node_load1` / `node_load5` /
-  `node_load15`. On hosts that also run Codexray's node-exporter, run only one of the two for node
-  metrics: the backend currently shows load twice for such a node.
-- Soak-test workloads and scripts (`scripts/soak/`), deployment/canary/rollback guide.
 
 ### Upgrade notes
 - pprof is no longer reachable on `--listen`. Use `kubectl port-forward <pod> 10302` (the pod
