@@ -37,8 +37,12 @@ var (
 
 	L7EventsBufferPages = kingpin.Flag("l7-events-buffer-pages", "Per-CPU size of the L7 events perf buffer, in memory pages. Raise it when the agent logs 'l7_events lost samples'").Default("128").Envar("L7_EVENTS_BUFFER_PAGES").Int()
 
-	ContainerAllowlist = kingpin.Flag("container-allowlist", "List of allowed containers (regex patterns)").Envar("CONTAINER_ALLOWLIST").Strings()
+	ContainerAllowlist = kingpin.Flag("container-allowlist", "Regex patterns of the container IDs to monitor, e.g. ^/k8s/(prod|payments)/. Without a list, with an invalid pattern or with a catch-all pattern (.*, ^/k8s/.*) the agent runs in node-only mode: node metrics only, no container data").Envar("CONTAINER_ALLOWLIST").Strings()
 	ContainerDenylist  = kingpin.Flag("container-denylist", "List of denied containers (regex patterns)").Envar("CONTAINER_DENYLIST").Strings()
+
+	MaxMonitoredContainers = kingpin.Flag("max-monitored-containers", "Maximum containers monitored by this agent; containers past it are skipped and counted in node_agent_dropped_total{component=\"containers\",reason=\"cap\"}. 0 disables the cap").Default("250").Envar("MAX_MONITORED_CONTAINERS").Int()
+	MaxSeriesPerScrape     = kingpin.Flag("max-series-per-scrape", "Maximum series sent per scrape from the agent's own metrics (DogStatsD has its own caps). Above it the newest containers are dropped whole; node series and the containers monitored longest are kept. 0 disables the cap").Default("20000").Envar("MAX_SERIES_PER_SCRAPE").Int()
+	L7DisabledContainers   = kingpin.Flag("l7-disabled-containers", "Regex patterns of container IDs whose outgoing eBPF L7 metrics and traces are off (TCP and DNS metrics stay on), for apps that report through OpenTelemetry. An app can also set CODEXRAY_EBPF_L7=disabled in its own environment").Envar("L7_DISABLED_CONTAINERS").Strings()
 
 	ExcludeHTTPMetricsByPath = kingpin.Flag("exclude-http-requests-by-path", "Skip HTTP metrics and traces by path").Envar("EXCLUDE_HTTP_REQUESTS_BY_PATH").Strings()
 

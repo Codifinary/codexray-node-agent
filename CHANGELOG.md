@@ -6,7 +6,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+- **Node-only mode replaces exiting over the container allowlist.** Without
+  `CONTAINER_ALLOWLIST`, with an invalid pattern, or with a catch-all pattern (`.*`, `^/k8s/`,
+  `^/k8s(-cronjob)?/`, `^/system\.slice/.*`, ...), the agent keeps running and sends node metrics
+  only: no container metrics, logs, traces or profiles, and the eBPF tracer is not loaded. A
+  pattern is a catch-all when it matches a made-up container ID no real workload has. The reason
+  is logged as `NODE-ONLY MODE` and `node_agent_feature_enabled{feature="containers"}` is `0`.
+  The shipped manifests use a placeholder allowlist to fill in, and `install.sh` warns instead of
+  refusing.
+
 ### Added
+- **Caps per agent**: `MAX_MONITORED_CONTAINERS` (default `250`) and `MAX_SERIES_PER_SCRAPE`
+  (default `20000`; the newest containers are dropped whole, so a burst of new pods can't push
+  out the apps already monitored; node series are always kept). Counted in
+  `node_agent_dropped_total{component="containers",reason="cap"}` (once per container turned away)
+  and `{component="metrics",reason="series_cap"}` (per series dropped).
+- **Per-app eBPF L7 switch** for apps that report through OpenTelemetry:
+  `CODEXRAY_EBPF_L7=disabled` in the app's environment, or `L7_DISABLED_CONTAINERS` (regexes on
+  container IDs) in the agent's. The container's outgoing L7 metrics and eBPF traces stop; TCP and
+  DNS metrics and the calls its callers record stay. New gauge `container_ebpf_l7_disabled`.
+
 - **Log level filter for exported logs** (`CONTAINER_LOG_MIN_LEVEL`, default `all`): with log
   collection on, export only lines at or above `debug`, `info`, `warning`, `error` or `critical`.
   `warning` exports warning, error and critical lines. Lines whose level cannot be detected are
@@ -27,7 +47,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Re-running the installer keeps the existing env file and only replaces the settings passed again. It used to delete the file, which dropped the API key and endpoint on upgrade.
   - Under a 400M cap with L7, traces and logs on, the agent is OOM-killed at startup: it peaks at about 513 MiB, about 232 MiB of that kernel memory, mostly eBPF maps. Use at least 1G when L7 is on.
 
+### Removed
+- The agent's own Go runtime, process and promhttp metrics (`go_*`, `process_*`, `promhttp_*`,
+  about 50 series per agent) are no longer sent to the collector. They stay on the local
+  `/metrics` endpoint; `node_agent_*` reports the agent's memory and CPU.
 ### Fixed
+- **`CODEXRAY_*` switches on containers started after the agent.** The agent registers a
+  container's first process at fork and read its switches then, before exec gave it the
+  container's environment, so `CODEXRAY_EBPF_L7`, `CODEXRAY_EBPF_TRACES`,
+  `CODEXRAY_EBPF_PROFILING` and `CODEXRAY_LOG_MONITORING` only worked for containers already
+  running when the agent started. The environment is now re-read (at most once a second) until
+  the process is 5s old; profiling re-reads it when it first profiles the process, and log
+  parsers started before a `CODEXRAY_LOG_MONITORING=disabled` process was known are stopped.
 - **Missing L7 requests and spans on short-lived connections.** Clients that open a new connection per request (Python urllib/requests without a session, curl, many scripts) lost most successful requests: about 5% of 2xx responses were recorded, against 95% of errors. Connection events and L7 events are read from different perf buffers. An L7 event could therefore be processed after the next connection had reused the same pid/fd, which failed the timestamp check, or before its own connection's open event.
   - Replaced connections are now indexed by pid/fd/timestamp.
   - Events that arrive early are held for up to 5 s (at most 1000 per container) and replayed when the connection opens.
@@ -36,11 +67,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed (breaking default)
 - **Container allowlist in the manifests and installer.** `--container-allowlist` was required in
-  1.4.0/1.4.1 (optional again since 1.5.0), but the manifests and `install.sh` did not set it, so
-  those agents exited at startup. Both manifests now list every pod (`^/k8s(-cronjob)?/`) and the kubelet and container runtime
-  services; narrow them per cluster. `install.sh` stops with an explanation when
-  `CONTAINER_ALLOWLIST` is neither passed nor already in the env file, instead of installing a
-  unit that restarts forever. See docs/DEPLOYMENT.md, step 5.
+  1.4.0/1.4.1 (optional again in 1.5.0), but the manifests and `install.sh` did not set it, so
+  those agents exited at startup. The manifests and `install.sh` now ask for one; without it the
+  agent runs in node-only mode (see the first entry under Changed). See docs/DEPLOYMENT.md, step 5.
 - **`SCRAPE_INTERVAL` now defaults to `20s`** (was `15s`): the agent gathers and sends its metrics
   every 20 s. Set `SCRAPE_INTERVAL=15s` to keep the old rate.
 - **`MIN_CONTAINER_AGE`** behavior is now explicit: it gates metrics only (unchanged);

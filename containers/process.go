@@ -35,7 +35,12 @@ type Process struct {
 	Pid       uint32
 	StartedAt time.Time
 
-	Flags proc.Flags
+	// env holds the CODEXRAY_* switches from the process environment. Read them
+	// through flags(): a read at registration can predate the process's exec.
+	env        proc.Flags
+	envLock    sync.Mutex
+	envReadAt  time.Time
+	envSettled bool
 
 	netNsId string
 
@@ -63,11 +68,40 @@ type Process struct {
 
 func NewProcess(pid uint32, stats *taskstats.Stats, tracer *ebpftracer.Tracer) *Process {
 	p := &Process{Pid: pid, StartedAt: stats.BeginTime}
-	p.Flags, _ = proc.GetFlags(pid)
 	p.ctx, p.cancelFunc = context.WithCancel(context.Background())
 	diag.ProcessesActive.Inc()
 	go p.instrument(tracer)
 	return p
+}
+
+// flagsSettleAfter is how long after its start a process's environment is
+// taken as final. A container's first process is forked by the runtime and gets
+// the container's environment only at exec, a few milliseconds later; the
+// agent registers it at fork, so a read at registration sees the runtime's.
+const flagsSettleAfter = 5 * time.Second
+
+// flagsRereadInterval bounds the re-reads of a young process's environment:
+// flags is called per L7 event.
+const flagsRereadInterval = time.Second
+
+// flags returns the process's CODEXRAY_* switches, re-reading the environment
+// (at most once per flagsRereadInterval) until the process is old enough for
+// it to be final.
+func (p *Process) flags() proc.Flags {
+	p.envLock.Lock()
+	defer p.envLock.Unlock()
+	if p.envSettled {
+		return p.env
+	}
+	now := time.Now()
+	if p.envReadAt.IsZero() || now.Sub(p.envReadAt) >= flagsRereadInterval {
+		if f, err := proc.GetFlags(p.Pid); err == nil {
+			p.env = f
+		}
+		p.envReadAt = now
+		p.envSettled = now.Sub(p.StartedAt) > flagsSettleAfter
+	}
+	return p.env
 }
 
 func (p *Process) NetNsId() string {

@@ -193,8 +193,10 @@ type Container struct {
 	// are counted as ignored instead of being deferred and then reported as unmatched.
 	ignoredConnections map[pidFdTs]*ignoredConnection
 
-	l7Stats  L7Stats
-	dnsStats *L7Metrics
+	l7Stats L7Stats
+	// l7DisabledByConfig: --l7-disabled-containers matches this container.
+	l7DisabledByConfig bool
+	dnsStats           *L7Metrics
 	// dnsDomains holds the domain label values seen by this container, for DNS_MAX_DOMAINS_PER_CONTAINER.
 	dnsDomains        map[string]struct{}
 	dnsOverflowLogged bool
@@ -251,6 +253,7 @@ func NewContainer(id ContainerID, cg *cgroup.Cgroup, md *ContainerMetadata, pid 
 		connectionsByPidFd:       map[PidFd]*ActiveConnection{},
 		replacedConnections:      map[pidFdTs]*ActiveConnection{},
 		l7Stats:                  L7Stats{},
+		l7DisabledByConfig:       common.L7DisabledByConfig(cid),
 		dnsStats:                 &L7Metrics{},
 		dnsDomains:               map[string]struct{}{},
 
@@ -292,6 +295,19 @@ func NewContainer(id ContainerID, cg *cgroup.Cgroup, md *ContainerMetadata, pid 
 // Close releases everything the container owns: log parsers (tailers, journald subscriptions and
 // their goroutines), any processes still attached (and their uprobes), and the gc goroutine.
 // It is idempotent and safe to call concurrently with Collect.
+// stopLogParsers stops the container's log parsers, for CODEXRAY_LOG_MONITORING=disabled
+// found after they started. c.lock must be held; the parsers stop outside it.
+func (c *Container) stopLogParsers() {
+	parsers := c.logParsers
+	c.logParsers = map[string]*LogParser{}
+	klog.InfoS("stopping log monitoring due to CODEXRAY_LOG_MONITORING=disabled", "cg", c.cgroup.Id)
+	go func() {
+		for _, p := range parsers {
+			p.Stop()
+		}
+	}()
+}
+
 func (c *Container) Close() {
 	c.closeOnce.Do(func() {
 		c.lock.Lock()
@@ -430,6 +446,17 @@ func (c *Container) Collect(ch chan<- prometheus.Metric) {
 	}
 
 	ch <- counter(metrics.Restarts, float64(c.restarts))
+
+	pf := c.processFlags()
+	if c.l7Disabled(pf) {
+		ch <- gauge(metrics.L7Disabled, 1)
+		// Switched off with no L7 event since: drop series from before the switch.
+		c.l7Stats = L7Stats{}
+	}
+	if pf.LogMonitoringDisabled && len(c.logParsers) > 0 {
+		// The parsers started with the container, before its processes' switches were known.
+		c.stopLogParsers()
+	}
 
 	if c.oomKills > 0 {
 		ch <- counter(metrics.OOMKills, float64(c.oomKills))
@@ -1096,20 +1123,46 @@ func (c *Container) expirePendingL7(now time.Time) {
 	}
 }
 
+// processFlags ORs the CODEXRAY_* switches of the container's processes: a
+// switch set on any of them applies to the container. c.lock must be held.
+func (c *Container) processFlags() proc.Flags {
+	var f proc.Flags
+	for _, p := range c.processes {
+		pf := p.flags()
+		f.EbpfL7Disabled = f.EbpfL7Disabled || pf.EbpfL7Disabled
+		f.EbpfTracesDisabled = f.EbpfTracesDisabled || pf.EbpfTracesDisabled
+		f.EbpfProfilingDisabled = f.EbpfProfilingDisabled || pf.EbpfProfilingDisabled
+		f.LogMonitoringDisabled = f.LogMonitoringDisabled || pf.LogMonitoringDisabled
+	}
+	return f
+}
+
+// l7Disabled reports whether eBPF L7 is off for the container: by
+// --l7-disabled-containers, or by CODEXRAY_EBPF_L7=disabled on any of its processes.
+// c.lock must be held.
+func (c *Container) l7Disabled(f proc.Flags) bool {
+	return c.l7DisabledByConfig || f.EbpfL7Disabled
+}
+
 // observeL7 records metrics and traces for an L7 event on conn. c.lock must be held.
 func (c *Container) observeL7(conn *ActiveConnection, r *l7.RequestData) {
+	pf := c.processFlags()
+	if c.l7Disabled(pf) {
+		// The app reports its calls through OpenTelemetry. L7 is recorded on the calling
+		// side, so this drops only the container's outgoing calls; callers still record
+		// their calls into it, and TCP metrics (service-map edges) are unaffected.
+		if len(c.l7Stats) > 0 {
+			c.l7Stats = L7Stats{} // stop exporting series from before the switch
+		}
+		return
+	}
 	var stats *L7Metrics // nil-safe: observe is a no-op when L7 metrics are disabled
 	if flags.Telemetry.L7Metrics {
 		stats = c.l7Stats.get(r.Protocol, conn.DestinationKey.ForMetrics())
 	}
 
-	ebpfTracesDisabled := !flags.Telemetry.L7Traces || (minAgeGatesLogsAndTraces() && c.youngerThanMinAge(time.Now()))
-	for _, p := range c.processes {
-		if p.Flags.EbpfTracesDisabled {
-			ebpfTracesDisabled = true
-			break
-		}
-	}
+	ebpfTracesDisabled := pf.EbpfTracesDisabled || !flags.Telemetry.L7Traces ||
+		(minAgeGatesLogsAndTraces() && c.youngerThanMinAge(time.Now()))
 	var trace *tracing.Trace
 	if !ebpfTracesDisabled {
 		trace = c.tracer.NewTrace(conn.DestinationKey.ActualDestinationIfKnown())
@@ -1424,11 +1477,9 @@ func (c *Container) runLogParser(logPath string) {
 		return
 	}
 
-	for _, p := range c.processes {
-		if p.Flags.LogMonitoringDisabled {
-			klog.InfoS("skipping log monitoring due to CODEXRAY_LOG_MONITORING=disabled", "cg", c.cgroup.Id)
-			return
-		}
+	if c.processFlags().LogMonitoringDisabled {
+		klog.InfoS("skipping log monitoring due to CODEXRAY_LOG_MONITORING=disabled", "cg", c.cgroup.Id)
+		return
 	}
 
 	containerId := string(c.id)

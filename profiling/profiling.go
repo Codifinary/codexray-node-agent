@@ -282,6 +282,16 @@ func (tf *TargetFinder) FindTarget(pid uint32) *sd.Target {
 	pflags := pi.flags
 	tf.lock.Unlock()
 
+	if needsInit {
+		// The flags handed over at process start can predate the process's exec;
+		// it is at least CollectInterval old now, so its environment is final.
+		if f, err := proc.GetFlags(pid); err == nil {
+			pflags = f
+			tf.lock.Lock()
+			pi.flags = f
+			tf.lock.Unlock()
+		}
+	}
 	if pflags.EbpfProfilingDisabled {
 		return nil
 	}

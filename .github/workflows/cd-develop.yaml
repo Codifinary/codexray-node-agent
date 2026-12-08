@@ -91,12 +91,6 @@ jobs:
           GOARCH=amd64 GOOS=linux CGO_ENABLED=1 go build -mod=readonly -ldflags "-X main.version=${{ env.VERSION }}" -o ${{ env.BINARY_NAME }} .
           ls -la ${{ env.BINARY_NAME }}
 
-      # Build the codexray-node-agent Binary (with GPU)
-      - name: Build ${{ env.BINARY_NAME }} Binary (with GPU)
-        run: |
-          GOARCH=amd64 GOOS=linux CGO_ENABLED=1 go build -mod=readonly -tags gpu -ldflags "-X main.version=${{ env.VERSION }}" -o ${{ env.BINARY_NAME }}-gpu .
-          ls -la ${{ env.BINARY_NAME }}-gpu
-
       # Build Docker Image (without GPU)
       - name: Build Docker Image (without GPU)
         run: |
@@ -104,18 +98,10 @@ jobs:
             -t ${{ env.GHCR_REGISTRY }}:${{ env.IMAGE_TAG }} \
             -f Dockerfile .
 
-      # Build Docker Image (with GPU)
-      - name: Build Docker Image (with GPU)
-        run: |
-          docker build --build-arg VERSION="${{ env.VERSION }}" --build-arg BUILD_GPU=true \
-            -t ${{ env.GHCR_REGISTRY }}-gpu:${{ env.IMAGE_TAG }} \
-            -f Dockerfile .
-
       # Push Docker Images to GHCR
       - name: Push Docker Images to GHCR
         run: |
           docker push ${{ env.GHCR_REGISTRY }}:${{ env.IMAGE_TAG }}
-          docker push ${{ env.GHCR_REGISTRY }}-gpu:${{ env.IMAGE_TAG }}
 
       # Archive binaries with commit tag
       - name: Archive binary (without GPU) with commit tag
@@ -123,11 +109,4 @@ jobs:
         with:
           name: ${{ env.BINARY_NAME }}-${{ env.BINARY_TAG }}
           path: ${{ env.BINARY_NAME }}
-          retention-days: 30
-
-      - name: Archive binary (with GPU) with commit tag
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ env.BINARY_NAME }}-gpu-${{ env.BINARY_TAG }}
-          path: ${{ env.BINARY_NAME }}-gpu
           retention-days: 30

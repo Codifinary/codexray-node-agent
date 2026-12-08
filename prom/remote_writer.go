@@ -82,8 +82,10 @@ type Agent struct {
 
 	httpClient http.Client
 
-	spoolDir     string
-	maxSpoolSize int64
+	spoolDir        string
+	maxSpoolSize    int64
+	seriesCapLogged bool
+	seriesCap       *seriesCap
 
 	// Payloads scraped while the spool could not be written (e.g. a full disk), oldest first.
 	// They are sent from memory so node metrics keep flowing, and moved to the spool once it recovers.
@@ -460,6 +462,17 @@ func (a *Agent) scrape() error {
 		mfsByName[mf.GetName()] = mf
 	}
 	wr := buildWriteRequest(mfs, timestamp, a.labels)
+	if a.seriesCap == nil {
+		a.seriesCap = newSeriesCap()
+	}
+	if dropped, containers := a.seriesCap.apply(wr, *flags.MaxSeriesPerScrape); dropped > 0 {
+		diag.DroppedTotal.WithLabelValues("metrics", "series_cap").Add(float64(dropped))
+		if !a.seriesCapLogged {
+			a.seriesCapLogged = true
+			klog.Warningf("--max-series-per-scrape=%d reached: dropped %d series of %d containers this scrape (node series kept); narrow the allowlist or raise the cap",
+				*flags.MaxSeriesPerScrape, dropped, containers)
+		}
+	}
 	nodeSeries := len(wr.Timeseries)
 	type sourceSnapshot struct {
 		source SeriesSource
@@ -718,7 +731,7 @@ func makeLabels(labelsMap map[string]string, metricNameSuffix, bucket string) []
 func buildWriteRequest(mfs []*dto.MetricFamily, timestamp int64, extraLabels map[string]string) *prompb.WriteRequest {
 	wr := &prompb.WriteRequest{}
 	for _, mf := range mfs {
-		if len(mf.Metric) == 0 {
+		if len(mf.Metric) == 0 || localOnly(mf.GetName()) {
 			continue
 		}
 		mtype := fmtutil.MetricMetadataTypeValue[mf.Type.String()]
@@ -775,4 +788,103 @@ func addTimeseries(wr *prompb.WriteRequest, m *dto.Metric, labels map[string]str
 			Labels:  makeLabels(labels, "_count", ""),
 		})
 	}
+}
+
+// localOnlyPrefixes are the agent's own Go runtime, process and promhttp metrics. They stay
+// on the local /metrics endpoint for debugging but are not sent: the backend does not read
+// them, and node_agent_* already reports the agent's memory and CPU. They were about 50
+// series per agent, a quarter of a node-only agent's series.
+var localOnlyPrefixes = []string{"go_", "process_", "promhttp_"}
+
+func localOnly(name string) bool {
+	for _, p := range localOnlyPrefixes {
+		if strings.HasPrefix(name, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// seriesCap keeps each write request within --max-series-per-scrape. Node and agent series
+// (no container_id) are always kept. Containers are kept whole, oldest first: the order in
+// which they first appeared in a scrape, then container_id for those that appeared together.
+// So a burst of new containers cannot push out the apps already monitored. A container
+// that does not fit is skipped and smaller ones after it still get in.
+type seriesCap struct {
+	firstSeen map[string]uint64 // container_id -> number of the scrape it first appeared in
+	scrape    uint64
+}
+
+func newSeriesCap() *seriesCap {
+	return &seriesCap{firstSeen: map[string]uint64{}}
+}
+
+// apply trims wr in place and returns the number of series and containers dropped.
+// max <= 0 disables the cap.
+func (c *seriesCap) apply(wr *prompb.WriteRequest, max int) (int, int) {
+	if max <= 0 { // no cap: nothing to track
+		return 0, 0
+	}
+	c.scrape++
+	perContainer := map[string]int{}
+	nodeSeries := 0
+	for i := range wr.Timeseries {
+		if id := containerIdOf(&wr.Timeseries[i]); id != "" {
+			perContainer[id]++
+		} else {
+			nodeSeries++
+		}
+	}
+	// Remember when each container appeared; forget containers that are gone.
+	for id := range perContainer {
+		if _, ok := c.firstSeen[id]; !ok {
+			c.firstSeen[id] = c.scrape
+		}
+	}
+	for id := range c.firstSeen {
+		if _, ok := perContainer[id]; !ok {
+			delete(c.firstSeen, id)
+		}
+	}
+	if len(wr.Timeseries) <= max {
+		return 0, 0
+	}
+	ids := make([]string, 0, len(perContainer))
+	for id := range perContainer {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool {
+		if c.firstSeen[ids[i]] != c.firstSeen[ids[j]] {
+			return c.firstSeen[ids[i]] < c.firstSeen[ids[j]]
+		}
+		return ids[i] < ids[j]
+	})
+	budget := max - nodeSeries
+	keep := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if n := perContainer[id]; n <= budget {
+			keep[id] = true
+			budget -= n
+		}
+	}
+	kept := wr.Timeseries[:0]
+	dropped := 0
+	for _, ts := range wr.Timeseries {
+		if id := containerIdOf(&ts); id == "" || keep[id] {
+			kept = append(kept, ts)
+		} else {
+			dropped++
+		}
+	}
+	wr.Timeseries = kept
+	return dropped, len(ids) - len(keep)
+}
+
+func containerIdOf(ts *prompb.TimeSeries) string {
+	for _, l := range ts.Labels {
+		if l.Name == "container_id" {
+			return l.Value
+		}
+	}
+	return ""
 }

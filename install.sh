@@ -22,11 +22,16 @@ BINARY=
 MEMORY_MAX=${MEMORY_MAX:-}
 # Agent settings copied from the installer's environment into ${FILE_ENV}. Matched as
 # prefixes of NAME=value, so e.g. STATSD_ covers every STATSD_* setting.
-ENV_VARS="^(LISTEN|CGROUPFS_ROOT|DISABLE_LOG_PARSING|DISABLE_PINGER|DISABLE_L7_TRACING|TRACK_PUBLIC_NETWORK|EPHEMERAL_PORT_RANGE|PROVIDER|REGION|AVAILABILITY_ZONE|INSTANCE_TYPE|INSTANCE_LIFE_CYCLE|LOG_PER_SECOND|LOG_BURST|COLLECTOR_ENDPOINT|API_KEY|METRICS_ENDPOINT|TRACES_ENDPOINT|LOGS_ENDPOINT|PROFILES_ENDPOINT|SCRAPE_INTERVAL|WAL_DIR|INSECURE_SKIP_VERIFY|NODE_METRICS_ENABLED|CONTAINER_|EBPF_L7_|PROFILING_|TRACES_|GO_MEMORY_LIMIT_RATIO|GOMEMLIMIT|MEMORY_WATCHDOG_|PPROF_|STATSD_|NODE_FS_|DNS_MAX_DOMAINS_PER_CONTAINER|EXCLUDE_HTTP_REQUESTS_BY_PATH|INSTRUMENTATION_DELAY|LOG_PATTERNS_MAX|MAX_LABEL_LENGTH|MAX_SPOOL_SIZE|MIN_CONTAINER_AGE)"
+ENV_VARS="^(LISTEN|CGROUPFS_ROOT|DISABLE_LOG_PARSING|DISABLE_PINGER|DISABLE_L7_TRACING|TRACK_PUBLIC_NETWORK|EPHEMERAL_PORT_RANGE|PROVIDER|REGION|AVAILABILITY_ZONE|INSTANCE_TYPE|INSTANCE_LIFE_CYCLE|LOG_PER_SECOND|LOG_BURST|COLLECTOR_ENDPOINT|API_KEY|METRICS_ENDPOINT|TRACES_ENDPOINT|LOGS_ENDPOINT|PROFILES_ENDPOINT|SCRAPE_INTERVAL|WAL_DIR|INSECURE_SKIP_VERIFY|NODE_METRICS_ENABLED|CONTAINER_|EBPF_L7_|PROFILING_|TRACES_|GO_MEMORY_LIMIT_RATIO|GOMEMLIMIT|MEMORY_WATCHDOG_|PPROF_|STATSD_|NODE_FS_|DNS_MAX_DOMAINS_PER_CONTAINER|EXCLUDE_HTTP_REQUESTS_BY_PATH|INSTRUMENTATION_DELAY|LOG_PATTERNS_MAX|MAX_LABEL_LENGTH|MAX_SPOOL_SIZE|MIN_CONTAINER_AGE|MAX_MONITORED_CONTAINERS|MAX_SERIES_PER_SCRAPE|L7_DISABLED_CONTAINERS)"
 
 info()
 {
     echo '[INFO] ' "$@"
+}
+
+warn()
+{
+    echo '[WARN] ' "$@" >&2
 }
 
 fatal()
@@ -49,9 +54,10 @@ show_help() {
     echo "read from the environment, e.g.:"
     echo "  sudo COLLECTOR_ENDPOINT=http://host:8182/ingest API_KEY=... \\"
     echo "       CONTAINER_ALLOWLIST='^/system.slice/(nginx|postgresql)[.]service\$' sh install.sh"
-    echo "CONTAINER_ALLOWLIST is required (since v1.4.0): one regex on the container ID (/system.slice/<unit>,"
+    echo "CONTAINER_ALLOWLIST: one regex on the container ID (/system.slice/<unit>,"
     echo "/docker/<name>, ...) of the services or containers to monitor; use alternation (a|b) for several,"
-    echo "and [.] rather than a backslash."
+    echo "and [.] rather than a backslash. Without it, or with a catch-all like .*, the agent sends node"
+    echo "metrics only (node-only mode)."
     echo "On upgrade, settings already in ${FILE_ENV} are kept unless set again, and so are the"
     echo "existing unit's MemoryMax, LISTEN and WAL_DIR."
 }
@@ -231,9 +237,9 @@ systemd_disable() {
 # Writes ${FILE_ENV}: settings exported to this script replace the same names in the
 # existing file; everything else in the existing file is kept, so an upgrade does not
 # drop the API key or endpoint. The file is root-only (0600) because it holds API_KEY.
-# The agent exits at startup without a container allowlist (required since v1.4.0). Check before
-# anything is changed, so a missing allowlist never leaves a stopped service or a unit that
-# restarts forever. It may come from this run's environment or the existing env file.
+# Without a container allowlist the agent runs in node-only mode (node metrics, no container
+# data). Warn so the install is not mistaken for a full one. It may come from this run's
+# environment or the existing env file.
 verify_allowlist() {
     if [ -n "${CONTAINER_ALLOWLIST}" ]; then
         return
@@ -241,7 +247,7 @@ verify_allowlist() {
     if $SUDO grep -qE "^CONTAINER_ALLOWLIST=['\"]?[^'\"]" ${FILE_ENV} 2>/dev/null; then
         return
     fi
-    fatal "CONTAINER_ALLOWLIST is required: set it to a regex for the services or containers to monitor, e.g. CONTAINER_ALLOWLIST='^/system.slice/(nginx|postgresql)[.]service\$'"
+    warn "CONTAINER_ALLOWLIST is not set: the agent will run in node-only mode (node metrics only, no container data). Set it to a regex for the services or containers to monitor, e.g. CONTAINER_ALLOWLIST='^/system.slice/(nginx|postgresql)[.]service\$', and re-run"
 }
 
 create_env_file() {

@@ -12,6 +12,7 @@ import (
 var metrics = struct {
 	ContainerInfo *prometheus.Desc
 	Restarts      *prometheus.Desc
+	L7Disabled    *prometheus.Desc
 
 	CPULimit      *prometheus.Desc
 	CPUUsage      *prometheus.Desc
@@ -68,6 +69,8 @@ var metrics = struct {
 	ContainerInfo: metric("container_info", "Meta information about the container", "image", "systemd_triggered_by"),
 
 	Restarts: metric("container_restarts_total", "Number of times the container was restarted"),
+
+	L7Disabled: metric("container_ebpf_l7_disabled", "1 when eBPF L7 metrics and traces are off for the container (CODEXRAY_EBPF_L7=disabled or --l7-disabled-containers); TCP metrics stay on"),
 
 	CPULimit:      metric("container_resources_cpu_limit_cores", "CPU limit of the container"),
 	CPUUsage:      metric("container_resources_cpu_usage_seconds_total", "Total CPU time consumed by the container"),
