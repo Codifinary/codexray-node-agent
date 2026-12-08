@@ -124,7 +124,7 @@ func NewRegistry(reg prometheus.Registerer, processInfoCh chan<- ProcessInfo, gp
 		processInfoCh: processInfoCh,
 
 		// L7 eBPF programs and TLS uprobes are needed for either L7 metrics or L7 traces.
-		tracer: ebpftracer.NewTracer(hostNetNs, selfNetNs, !flags.Telemetry.L7Probes()),
+		tracer: ebpftracer.NewTracer(hostNetNs, selfNetNs, !flags.Telemetry.L7Probes(), *flags.L7EventsBufferPages),
 
 		trafficStatsUpdateCh: make(chan *TrafficStatsUpdate),
 		nodejsStatsUpdateCh:  make(chan *NodejsStatsUpdate),
