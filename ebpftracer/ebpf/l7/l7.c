@@ -39,6 +39,11 @@
     }                                       \
 })
 
+// Whether a check for protocol p runs on a connection whose confirmed protocol is pinned.
+// An HTTP/1 connection may upgrade to HTTP/2 (h2c).
+#define L7_ALLOWED(pinned, p) ((pinned) == PROTOCOL_UNKNOWN || (pinned) == (p) || \
+                               ((pinned) == PROTOCOL_HTTP && (p) == PROTOCOL_HTTP2))
+
 #define IOVEC_BUF_SIZE MAX_PAYLOAD_SIZE * 2  // must be double of MAX_PAYLOAD_SIZE
 #define MAX_IOVEC_SIZE 32
 
@@ -223,9 +228,14 @@ int trace_enter_write(void *ctx, __u64 fd, __u16 is_tls, char *buf, __u64 size, 
     k.is_tls = is_tls;
     k.stream_id = -1;
 
-    if (is_http_request(payload)) {
+    // Once a protocol is confirmed on the connection (see struct connection), only it is looked
+    // for: every write used to run the whole chain below, so a Kafka or ClickHouse write that
+    // also fit an earlier check (HTTP/2, ZooKeeper) was reported as that protocol.
+    __u8 pinned = conn->protocol[is_tls ? 1 : 0];
+
+    if (L7_ALLOWED(pinned, PROTOCOL_HTTP) && is_http_request(payload)) {
         req->protocol = PROTOCOL_HTTP;
-    } else if (is_postgres_query(payload, size, &req->request_type)) {
+    } else if (L7_ALLOWED(pinned, PROTOCOL_POSTGRES) && is_postgres_query(payload, size, &req->request_type)) {
         if (req->request_type == POSTGRES_FRAME_CLOSE) {
             struct l7_event *e = bpf_map_lookup_elem(&l7_event_heap, &zero);
             if (!e) {
@@ -239,11 +249,11 @@ int trace_enter_write(void *ctx, __u64 fd, __u16 is_tls, char *buf, __u64 size, 
             return 0;
         }
         req->protocol = PROTOCOL_POSTGRES;
-    } else if (is_redis_query(payload, size)) {
+    } else if (L7_ALLOWED(pinned, PROTOCOL_REDIS) && is_redis_query(payload, size)) {
         req->protocol = PROTOCOL_REDIS;
-    } else if (is_memcached_query(payload, size)) {
+    } else if (L7_ALLOWED(pinned, PROTOCOL_MEMCACHED) && is_memcached_query(payload, size)) {
         req->protocol = PROTOCOL_MEMCACHED;
-    } else if (is_mysql_query(payload, size, &req->request_type)) {
+    } else if (L7_ALLOWED(pinned, PROTOCOL_MYSQL) && is_mysql_query(payload, size, &req->request_type)) {
         if (req->request_type == MYSQL_COM_STMT_CLOSE) {
             struct l7_event *e = bpf_map_lookup_elem(&l7_event_heap, &zero);
             if (!e) {
@@ -257,9 +267,9 @@ int trace_enter_write(void *ctx, __u64 fd, __u16 is_tls, char *buf, __u64 size, 
             return 0;
         }
         req->protocol = PROTOCOL_MYSQL;
-    } else if (is_mongo_query(payload, size)) {
+    } else if (L7_ALLOWED(pinned, PROTOCOL_MONGO) && is_mongo_query(payload, size)) {
         req->protocol = PROTOCOL_MONGO;
-    } else if (is_rabbitmq_produce(payload, size)) {
+    } else if (L7_ALLOWED(pinned, PROTOCOL_RABBITMQ) && is_rabbitmq_produce(payload, size)) {
         struct l7_event *e = bpf_map_lookup_elem(&l7_event_heap, &zero);
         if (!e) {
             return 0;
@@ -268,7 +278,7 @@ int trace_enter_write(void *ctx, __u64 fd, __u16 is_tls, char *buf, __u64 size, 
         e->method = METHOD_PRODUCE;
         send_event(ctx, e, cid, conn);
         return 0;
-    } else if (nats_method(payload, size) == METHOD_PRODUCE) {
+    } else if (L7_ALLOWED(pinned, PROTOCOL_NATS) && nats_method(payload, size) == METHOD_PRODUCE) {
         struct l7_event *e = bpf_map_lookup_elem(&l7_event_heap, &zero);
         if (!e) {
             return 0;
@@ -277,9 +287,18 @@ int trace_enter_write(void *ctx, __u64 fd, __u16 is_tls, char *buf, __u64 size, 
         e->method = METHOD_PRODUCE;
         send_event(ctx, e, cid, conn);
         return 0;
-    } else if (is_cassandra_request(payload, size, &k.stream_id)) {
+    } else if (L7_ALLOWED(pinned, PROTOCOL_CASSANDRA) && is_cassandra_request(payload, size, &k.stream_id)) {
         req->protocol = PROTOCOL_CASSANDRA;
-    } else if (looks_like_http2_frame(payload, size, METHOD_HTTP2_CLIENT_FRAMES)) {
+    } else if (L7_ALLOWED(pinned, PROTOCOL_CLICKHOUSE) && is_clickhouse_query(payload, size)) {
+        req->protocol = PROTOCOL_CLICKHOUSE;
+    } else if (L7_ALLOWED(pinned, PROTOCOL_KAFKA) && is_kafka_request(payload, size, &req->request_id)) {
+        // Before HTTP/2 and ZooKeeper: both checks also pass some Kafka requests.
+        req->protocol = PROTOCOL_KAFKA;
+        struct l7_request *prev_req = bpf_map_lookup_elem(&active_l7_requests, &k);
+        if (prev_req && prev_req->protocol == PROTOCOL_KAFKA) {
+            req->ns = prev_req->ns;
+        }
+    } else if (L7_ALLOWED(pinned, PROTOCOL_HTTP2) && looks_like_http2_frame(payload, size, METHOD_HTTP2_CLIENT_FRAMES)) {
         struct l7_event *e = bpf_map_lookup_elem(&l7_event_heap, &zero);
         if (!e) {
             return 0;
@@ -291,21 +310,13 @@ int trace_enter_write(void *ctx, __u64 fd, __u16 is_tls, char *buf, __u64 size, 
         COPY_PAYLOAD(e->payload, size, payload);
         send_event(ctx, e, cid, conn);
         return 0;
-    } else if (is_clickhouse_query(payload, size)) {
-        req->protocol = PROTOCOL_CLICKHOUSE;
-    } else if (is_zk_request(payload, total_size)) {
+    } else if (L7_ALLOWED(pinned, PROTOCOL_ZOOKEEPER) && is_zk_request(payload, total_size)) {
         req->protocol = PROTOCOL_ZOOKEEPER;
-    }  else if (is_kafka_request(payload, size, &req->request_id)) {
-        req->protocol = PROTOCOL_KAFKA;
-        struct l7_request *prev_req = bpf_map_lookup_elem(&active_l7_requests, &k);
-        if (prev_req && prev_req->protocol == PROTOCOL_KAFKA) {
-            req->ns = prev_req->ns;
-        }
-    } else if (is_dubbo2_request(payload, size)) {
+    } else if (L7_ALLOWED(pinned, PROTOCOL_DUBBO2) && is_dubbo2_request(payload, size)) {
         req->protocol = PROTOCOL_DUBBO2;
-    } else if (is_dns_request(payload, size, &k.stream_id)) {
+    } else if (L7_ALLOWED(pinned, PROTOCOL_DNS) && is_dns_request(payload, size, &k.stream_id)) {
         req->protocol = PROTOCOL_DNS;
-    } else if (is_foundationdb_request(payload, size)) {
+    } else if (L7_ALLOWED(pinned, PROTOCOL_FOUNDATIONDB) && is_foundationdb_request(payload, size)) {
         req->protocol = PROTOCOL_FOUNDATIONDB;
     }
 
@@ -416,13 +427,15 @@ int trace_exit_read(void *ctx, __u64 id, __u32 pid, __u16 is_tls, long int ret) 
     e->statement_id = 0;
     e->payload_size = 0;
 
-    if (is_rabbitmq_consume(payload, ret)) {
+    __u8 pinned = conn->protocol[is_tls ? 1 : 0];
+
+    if (L7_ALLOWED(pinned, PROTOCOL_RABBITMQ) && is_rabbitmq_consume(payload, ret)) {
         e->protocol = PROTOCOL_RABBITMQ;
         e->method = METHOD_CONSUME;
         send_event(ctx, e, cid, conn);
         return 0;
     }
-    if (nats_method(payload, ret) == METHOD_CONSUME) {
+    if (L7_ALLOWED(pinned, PROTOCOL_NATS) && nats_method(payload, ret) == METHOD_CONSUME) {
         e->protocol = PROTOCOL_NATS;
         e->method = METHOD_CONSUME;
         send_event(ctx, e, cid, conn);
@@ -432,7 +445,7 @@ int trace_exit_read(void *ctx, __u64 id, __u32 pid, __u16 is_tls, long int ret) 
     struct l7_request *req = bpf_map_lookup_elem(&active_l7_requests, &k);
     int response = 0;
     if (!req) {
-        if (is_dns_response(payload, ret, &k.stream_id, &e->status)) {
+        if (L7_ALLOWED(pinned, PROTOCOL_DNS) && is_dns_response(payload, ret, &k.stream_id, &e->status)) {
             req = bpf_map_lookup_elem(&active_l7_requests, &k);
             if (!req) {
                 return 0;
@@ -444,13 +457,13 @@ int trace_exit_read(void *ctx, __u64 id, __u32 pid, __u16 is_tls, long int ret) 
             send_event(ctx, e, cid, conn);
             bpf_map_delete_elem(&active_l7_requests, &k);
             return 0;
-        } else if (is_cassandra_response(payload, ret, &k.stream_id, &e->status)) {
+        } else if (L7_ALLOWED(pinned, PROTOCOL_CASSANDRA) && is_cassandra_response(payload, ret, &k.stream_id, &e->status)) {
             req = bpf_map_lookup_elem(&active_l7_requests, &k);
             if (!req) {
                 return 0;
             }
             response = 1;
-        } else if (looks_like_http2_frame(payload, ret, METHOD_HTTP2_SERVER_FRAMES)) {
+        } else if (L7_ALLOWED(pinned, PROTOCOL_HTTP2) && looks_like_http2_frame(payload, ret, METHOD_HTTP2_SERVER_FRAMES)) {
             e->protocol = PROTOCOL_HTTP2;
             e->method = METHOD_HTTP2_SERVER_FRAMES;
             e->duration = bpf_ktime_get_ns();
@@ -527,6 +540,10 @@ int trace_exit_read(void *ctx, __u64 id, __u32 pid, __u16 is_tls, long int ret) 
     bpf_map_delete_elem(&active_l7_requests, &k);
     if (!response) {
         return 0;
+    }
+    // A request that got a response of its own protocol confirms the connection's protocol.
+    if (pinned == PROTOCOL_UNKNOWN) {
+        conn->protocol[is_tls ? 1 : 0] = e->protocol;
     }
     e->duration = bpf_ktime_get_ns() - req->ns;
     send_event(ctx, e, cid, conn);
