@@ -4,6 +4,31 @@ All notable changes to the Codexray Node Agent are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.1] — 2026-12-10
+
+ClickHouse L7 metrics and spans match the server (PR #67). Checked on DR against
+`system.query_log` for 20 minutes: 12,447 queries counted vs 12,434 run, 5.8% under 5 ms vs 6.4%,
+nothing over 5 s on either side. Agent memory 296–321 MiB, unchanged from 1.7.0, over a 33-minute
+soak; the 24 h soak in [docs/SOAK-TEST.md](docs/SOAK-TEST.md) was not run before this release.
+
+### Fixed
+- **ClickHouse L7 metrics and spans paired queries with the wrong replies.** Measured against
+  ClickHouse's own `system.query_log` for one hour of a ch-go client, 1.7.0 counted 22% fewer
+  queries than ran, reported 29% under 5 ms (the server saw 3.5%), a 1-2% tail over 5-10 s the
+  server never saw, and ~100 failed queries an hour when the server logged none. Three causes in
+  the eBPF matching, all from the upstream code:
+  - a reply ended at its first Data packet, which for an INSERT is the empty header block the
+    server sends before any data, so inserts were timed to the header;
+  - the reply was recognised by the first byte of each read, and buffered clients read from the
+    middle of packets, so a read starting with byte 2 was counted as an exception;
+  - a query still open on a connection (its end not recognised) blocked the next query
+    (`BPF_NOEXIST`): the next query was not counted, and the old one was closed by a later reply,
+    reporting the connection's idle time as latency.
+
+  A ClickHouse query now ends at EndOfStream (the last byte of a read that drained the socket)
+  or at an Exception checked down to its `DB::` name, and a new Query packet replaces an open one
+  on the same connection. Reads now record the size asked for (`read`, `recvfrom`).
+
 ## [1.7.0] — 2026-12-08
 
 OOM stabilization, node-only mode, per-agent caps, a per-app eBPF L7 switch for apps that report
