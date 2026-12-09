@@ -91,6 +91,7 @@ struct read_args {
     char* buf;
     __u64* ret;
     __u64 iovlen;
+    __u64 count; // bytes the caller asked for; 0 when unknown (readv, recvmsg, TLS)
 };
 
 struct {
@@ -315,12 +316,16 @@ int trace_enter_write(void *ctx, __u64 fd, __u16 is_tls, char *buf, __u64 size, 
         req->ns = bpf_ktime_get_ns();
     }
     COPY_PAYLOAD(req->payload, size, payload);
-    bpf_map_update_elem(&active_l7_requests, &k, req, BPF_NOEXIST);
+    // A ClickHouse connection runs one query at a time, so a new Query packet means the
+    // previous exchange is over even if its end was not seen. Keeping the old entry
+    // (BPF_NOEXIST) would drop the new query and later close the old one with the new
+    // query's reply, reporting the connection's idle time as query latency.
+    bpf_map_update_elem(&active_l7_requests, &k, req, req->protocol == PROTOCOL_CLICKHOUSE ? BPF_ANY : BPF_NOEXIST);
     return 0;
 }
 
 static inline __attribute__((__always_inline__))
-int trace_enter_read(__u64 id, __u32 pid, __u64 fd, char *buf, __u64 *ret, __u64 iovlen) {
+int trace_enter_read_sized(__u64 id, __u32 pid, __u64 fd, char *buf, __u64 *ret, __u64 iovlen, __u64 count) {
     struct connection_id cid = {};
     cid.pid = pid;
     cid.fd = fd;
@@ -335,8 +340,14 @@ int trace_enter_read(__u64 id, __u32 pid, __u64 fd, char *buf, __u64 *ret, __u64
     args.buf = buf;
     args.ret = ret;
     args.iovlen = iovlen;
+    args.count = count;
     bpf_map_update_elem(&active_reads, &id, &args, BPF_ANY);
     return 0;
+}
+
+static inline __attribute__((__always_inline__))
+int trace_enter_read(__u64 id, __u32 pid, __u64 fd, char *buf, __u64 *ret, __u64 iovlen) {
+    return trace_enter_read_sized(id, pid, fd, buf, ret, iovlen, 0);
 }
 
 static inline __attribute__((__always_inline__))
@@ -359,6 +370,9 @@ int trace_exit_read(void *ctx, __u64 id, __u32 pid, __u16 is_tls, long int ret) 
     k.is_tls = is_tls;
     k.stream_id = -1;
 
+    __u64 requested = args->count;
+    char *read_buf = args->buf;
+    __u64 iovlen = args->iovlen;
     bpf_map_delete_elem(&active_reads, &id);
 
     if (ret <= 0) {
@@ -372,6 +386,7 @@ int trace_exit_read(void *ctx, __u64 id, __u32 pid, __u16 is_tls, long int ret) 
             return 0;
         }
     }
+    __u64 read_size = ret;
     __u64 total_size = ret;
     int zero = 0;
     char* payload = args->buf;
@@ -476,7 +491,22 @@ int trace_exit_read(void *ctx, __u64 id, __u32 pid, __u16 is_tls, long int ret) 
     } else if (e->protocol == PROTOCOL_KAFKA) {
         response = is_kafka_response(payload, req->request_id);
     } else if (e->protocol == PROTOCOL_CLICKHOUSE) {
-        response = is_clickhouse_response(payload, &e->status);
+        // The reply ends with its last packet, so only a read that drained the socket (it
+        // returned less than asked for, or the size asked for is unknown) can hold the end.
+        __u8 last = 0xff;
+        if (!requested || read_size < requested) {
+            if (!iovlen) {
+                if (bpf_probe_read(&last, sizeof(last), read_buf + read_size - 1)) {
+                    last = 0xff;
+                }
+            } else if (read_size <= MAX_PAYLOAD_SIZE) { // the copy holds the whole read
+                __u64 i = (read_size - 1) & (MAX_PAYLOAD_SIZE - 1);
+                if (bpf_probe_read(&last, sizeof(last), payload + i)) {
+                    last = 0xff;
+                }
+            }
+        }
+        response = is_clickhouse_response(payload, ret, last, &e->status);
         if (!response) {
             return 0; // keeping the query in the map
         }
@@ -554,7 +584,7 @@ SEC("tracepoint/syscalls/sys_enter_read")
 int sys_enter_read(struct trace_event_raw_sys_enter_rw__stub* ctx) {
     __u64 id = bpf_get_current_pid_tgid();
     __u32 pid = id >> 32;
-    return trace_enter_read(id, pid, ctx->fd, ctx->buf, 0, 0);
+    return trace_enter_read_sized(id, pid, ctx->fd, ctx->buf, 0, 0, ctx->size);
 }
 
 SEC("tracepoint/syscalls/sys_enter_readv")
@@ -579,7 +609,7 @@ SEC("tracepoint/syscalls/sys_enter_recvfrom")
 int sys_enter_recvfrom(struct trace_event_raw_sys_enter_rw__stub* ctx) {
     __u64 id = bpf_get_current_pid_tgid();
     __u32 pid = id >> 32;
-    return trace_enter_read(id, pid, ctx->fd, ctx->buf, 0, 0);
+    return trace_enter_read_sized(id, pid, ctx->fd, ctx->buf, 0, 0, ctx->size);
 }
 
 SEC("tracepoint/syscalls/sys_exit_read")

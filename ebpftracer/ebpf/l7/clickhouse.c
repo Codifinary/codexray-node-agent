@@ -5,7 +5,6 @@
 
 #define CLICKHOUSE_CLIENT_CODE_QUERY 1
 
-#define CLICKHOUSE_SERVER_CODE_DATA 1
 #define CLICKHOUSE_SERVER_CODE_EXCEPTION 2
 #define CLICKHOUSE_SERVER_CODE_END_OF_STREAM 5
 
@@ -30,16 +29,28 @@ int is_clickhouse_query(char *buf, __u64 buf_size) {
     return 1;
 }
 
+// A ClickHouse reply is a sequence of packets: Data (the first one is an empty header block,
+// sent before the query runs), Progress, ProfileEvents, TableColumns, Log and so on, ending
+// with EndOfStream (a single byte, code 5) or Exception (code 2). Clients read through a
+// buffer, so one read can hold several packets or start inside one, and the first byte of
+// such a read is arbitrary. The query therefore ends only on:
+//   - an Exception at the start of a read, checked down to its name ("DB::..."), or
+//   - a read whose last byte is EndOfStream (last_byte, 0xff when unknown; the caller passes
+//     it only for reads that drained the socket).
+// Data no longer ends a query: it ended INSERTs at the header block, before any data was sent.
 static __always_inline
-int is_clickhouse_response(char *buf, __s32 *status) {
-    __u8 code = 0;
-    bpf_read(buf, code);
-    if (code == CLICKHOUSE_SERVER_CODE_DATA || code == CLICKHOUSE_SERVER_CODE_END_OF_STREAM) {
-        *status = STATUS_OK;
+int is_clickhouse_response(char *buf, __u64 size, __u8 last_byte, __s32 *status) {
+    __u8 b[10] = {};
+    bpf_read(buf, b);
+    // Exception: code, Int32 error code, then the exception name as a String ("DB::Exception",
+    // "DB::NetException", ...): one length byte and the "DB::" prefix.
+    if (size >= sizeof(b) && b[0] == CLICKHOUSE_SERVER_CODE_EXCEPTION &&
+        b[5] >= 4 && b[5] < 128 && b[6] == 'D' && b[7] == 'B' && b[8] == ':' && b[9] == ':') {
+        *status = STATUS_FAILED;
         return 1;
     }
-    if (code == CLICKHOUSE_SERVER_CODE_EXCEPTION) {
-        *status = STATUS_FAILED;
+    if (last_byte == CLICKHOUSE_SERVER_CODE_END_OF_STREAM) {
+        *status = STATUS_OK;
         return 1;
     }
     return 0;
