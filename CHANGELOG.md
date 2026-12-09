@@ -4,7 +4,12 @@ All notable changes to the Codexray Node Agent are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.7.1] — 2026-12-10
+
+ClickHouse L7 metrics and spans match the server (PR #67). Checked on DR against
+`system.query_log` for 20 minutes: 12,447 queries counted vs 12,434 run, 5.8% under 5 ms vs 6.4%,
+nothing over 5 s on either side. Agent memory 296–321 MiB, unchanged from 1.7.0, over a 33-minute
+soak; the 24 h soak in [docs/SOAK-TEST.md](docs/SOAK-TEST.md) was not run before this release.
 
 ### Fixed
 - **ClickHouse L7 metrics and spans paired queries with the wrong replies.** Measured against
