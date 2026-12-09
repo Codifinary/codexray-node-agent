@@ -56,14 +56,26 @@ int is_kafka_request(char *buf, __u64 buf_size, __s32 *request_id) {
     return 1;
 }
 
+// Producers keep up to 5 requests in flight on a connection (max.in.flight.requests), so each
+// request is kept under its own key: the low 15 bits of its correlation id as stream_id. A
+// response is matched by its correlation id, checked in full against the request's.
+#define KAFKA_STREAM_ID(correlation_id) ((__s16)((correlation_id) & 0x7fff))
+
+// Reads the response header at buf. Returns its length (> 0) and sets *correlation_id.
 static __always_inline
-int is_kafka_response(char *buf, __s32 request_id) {
+__s32 kafka_response_header(char *buf, __u64 buf_size, __s32 *correlation_id) {
     struct kafka_response_header h = {};
-    bpf_read(buf, h);
-    if (bpf_htonl(h.correlation_id) == request_id) {
-        return 1;
+    if (buf_size < sizeof(h)) {
+        return 0;
     }
-    return 0;
+    if (bpf_probe_read(&h, sizeof(h), buf)) {
+        return 0;
+    }
+    h.length = bpf_htonl(h.length);
+    h.correlation_id = bpf_htonl(h.correlation_id);
+    if (h.length < 4 || h.correlation_id < 0) {
+        return 0;
+    }
+    *correlation_id = h.correlation_id;
+    return h.length;
 }
-
-

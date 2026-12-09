@@ -26,6 +26,33 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     After that only that protocol is looked for on writes and reads; HTTP/1 may still upgrade to
     HTTP/2. Connections whose protocol never gets a matched response (HTTP/2, RabbitMQ, NATS
     publishes) are checked as before.
+- **Replies that span reads, and other per-protocol gaps.** A reply used to be judged by the
+  first bytes of one read. Requests now stay open until the end of their reply, found in the last
+  bytes of a read that drained the socket (it returned less than asked for). New eBPF test
+  `TestL7Protocols` (`L7_EBPF_TEST=1`, root) runs 23 exchanges through the tracer: 1.7.1 fails 18.
+  - **Postgres:** a statement ends at ReadyForQuery. INSERT/UPDATE/DELETE sent by pgx (Bind,
+    Describe, Execute, Sync; reply BindComplete, NoData, ...) were never reported, and latency
+    stopped at the first message. Failed if a read starts with ErrorResponse (after any
+    Parse/Bind/CloseComplete or NoData) or ReadyForQuery reports a failed transaction; an error
+    after rows in the same read is not seen.
+  - **Redis:** a reply ends with CRLF at the end of a drained read (large replies were dropped;
+    the end check read byte 1021 of longer reads). RESP3 types are recognised; `!` is a failure.
+    A pipeline in one write still counts as one request.
+  - **Memcached:** `END` (miss) is a reply; a `VALUE` reply ends with `END\r\n`.
+  - **MySQL:** a result set ends with its EOF (or CLIENT_DEPRECATE_EOF OK) packet, not its first
+    packet.
+  - **MongoDB:** `ok: 0` as the first field of the reply marks it failed (status was unknown);
+    write errors and compressed replies are not read.
+  - **Cassandra:** protocol v3, and v5 frames (uncompressed) are recognised; v4 only before.
+  - **Kafka:** each in-flight request is kept under its correlation id, and up to 5 responses in
+    one read are matched (one per connection before). Status stays unknown.
+  - **HTTP/1:** the method must be followed by a space.
+  - **DNS over TCP:** the 2-byte length prefix is handled.
+  - Postgres, MySQL, Redis and Memcached join ClickHouse in replacing a pending request with the
+    next one on the connection (BPF_ANY), so a reply whose end was missed cannot block the
+    connection's later requests.
+  - The read programs grow from about 2,900 to 4,026 instructions; loops are written out so that
+    nothing depends on the compiler unrolling them.
 
 ## [1.7.1] — 2026-12-10
 
