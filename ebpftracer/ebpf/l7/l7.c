@@ -39,8 +39,24 @@
     }                                       \
 })
 
+// Whether a check for protocol p runs on a connection whose confirmed protocol is pinned.
+// An HTTP/1 connection may upgrade to HTTP/2 (h2c).
+#define L7_ALLOWED(pinned, p) ((pinned) == PROTOCOL_UNKNOWN || (pinned) == (p) || \
+                               ((pinned) == PROTOCOL_HTTP && (p) == PROTOCOL_HTTP2))
+
 #define IOVEC_BUF_SIZE MAX_PAYLOAD_SIZE * 2  // must be double of MAX_PAYLOAD_SIZE
 #define MAX_IOVEC_SIZE 32
+
+// The last bytes of a read that drained the socket: it returned less than was asked for, or the
+// size asked for is unknown (readv, recvmsg, TLS). A reply that ends with a known trailer
+// (Postgres ReadyForQuery, CRLF, a MySQL EOF packet, ClickHouse EndOfStream) can only end in
+// such a read. end is the number of bytes held (up to 16), 0 if unknown.
+struct read_tail {
+    __u8 b[16];
+    __u32 end;
+};
+// The i-th byte from the end of the read, i = 1..end.
+#define TAIL_AT(t, i) ((t)->b[((t)->end - (i)) & 15])
 
 #include "http.c"
 #include "postgres.c"
@@ -223,9 +239,14 @@ int trace_enter_write(void *ctx, __u64 fd, __u16 is_tls, char *buf, __u64 size, 
     k.is_tls = is_tls;
     k.stream_id = -1;
 
-    if (is_http_request(payload)) {
+    // Once a protocol is confirmed on the connection (see struct connection), only it is looked
+    // for: every write used to run the whole chain below, so a Kafka or ClickHouse write that
+    // also fit an earlier check (HTTP/2, ZooKeeper) was reported as that protocol.
+    __u8 pinned = conn->protocol[is_tls ? 1 : 0];
+
+    if (L7_ALLOWED(pinned, PROTOCOL_HTTP) && is_http_request(payload)) {
         req->protocol = PROTOCOL_HTTP;
-    } else if (is_postgres_query(payload, size, &req->request_type)) {
+    } else if (L7_ALLOWED(pinned, PROTOCOL_POSTGRES) && is_postgres_query(payload, size, &req->request_type)) {
         if (req->request_type == POSTGRES_FRAME_CLOSE) {
             struct l7_event *e = bpf_map_lookup_elem(&l7_event_heap, &zero);
             if (!e) {
@@ -239,11 +260,11 @@ int trace_enter_write(void *ctx, __u64 fd, __u16 is_tls, char *buf, __u64 size, 
             return 0;
         }
         req->protocol = PROTOCOL_POSTGRES;
-    } else if (is_redis_query(payload, size)) {
+    } else if (L7_ALLOWED(pinned, PROTOCOL_REDIS) && is_redis_query(payload, size)) {
         req->protocol = PROTOCOL_REDIS;
-    } else if (is_memcached_query(payload, size)) {
+    } else if (L7_ALLOWED(pinned, PROTOCOL_MEMCACHED) && is_memcached_query(payload, size)) {
         req->protocol = PROTOCOL_MEMCACHED;
-    } else if (is_mysql_query(payload, size, &req->request_type)) {
+    } else if (L7_ALLOWED(pinned, PROTOCOL_MYSQL) && is_mysql_query(payload, size, &req->request_type)) {
         if (req->request_type == MYSQL_COM_STMT_CLOSE) {
             struct l7_event *e = bpf_map_lookup_elem(&l7_event_heap, &zero);
             if (!e) {
@@ -257,9 +278,9 @@ int trace_enter_write(void *ctx, __u64 fd, __u16 is_tls, char *buf, __u64 size, 
             return 0;
         }
         req->protocol = PROTOCOL_MYSQL;
-    } else if (is_mongo_query(payload, size)) {
+    } else if (L7_ALLOWED(pinned, PROTOCOL_MONGO) && is_mongo_query(payload, size)) {
         req->protocol = PROTOCOL_MONGO;
-    } else if (is_rabbitmq_produce(payload, size)) {
+    } else if (L7_ALLOWED(pinned, PROTOCOL_RABBITMQ) && is_rabbitmq_produce(payload, size)) {
         struct l7_event *e = bpf_map_lookup_elem(&l7_event_heap, &zero);
         if (!e) {
             return 0;
@@ -268,7 +289,7 @@ int trace_enter_write(void *ctx, __u64 fd, __u16 is_tls, char *buf, __u64 size, 
         e->method = METHOD_PRODUCE;
         send_event(ctx, e, cid, conn);
         return 0;
-    } else if (nats_method(payload, size) == METHOD_PRODUCE) {
+    } else if (L7_ALLOWED(pinned, PROTOCOL_NATS) && nats_method(payload, size) == METHOD_PRODUCE) {
         struct l7_event *e = bpf_map_lookup_elem(&l7_event_heap, &zero);
         if (!e) {
             return 0;
@@ -277,9 +298,15 @@ int trace_enter_write(void *ctx, __u64 fd, __u16 is_tls, char *buf, __u64 size, 
         e->method = METHOD_PRODUCE;
         send_event(ctx, e, cid, conn);
         return 0;
-    } else if (is_cassandra_request(payload, size, &k.stream_id)) {
+    } else if (L7_ALLOWED(pinned, PROTOCOL_CASSANDRA) && is_cassandra_request(payload, size, &k.stream_id)) {
         req->protocol = PROTOCOL_CASSANDRA;
-    } else if (looks_like_http2_frame(payload, size, METHOD_HTTP2_CLIENT_FRAMES)) {
+    } else if (L7_ALLOWED(pinned, PROTOCOL_CLICKHOUSE) && is_clickhouse_query(payload, size)) {
+        req->protocol = PROTOCOL_CLICKHOUSE;
+    } else if (L7_ALLOWED(pinned, PROTOCOL_KAFKA) && is_kafka_request(payload, size, &req->request_id)) {
+        // Before HTTP/2 and ZooKeeper: both checks also pass some Kafka requests.
+        req->protocol = PROTOCOL_KAFKA;
+        k.stream_id = KAFKA_STREAM_ID(req->request_id);
+    } else if (L7_ALLOWED(pinned, PROTOCOL_HTTP2) && looks_like_http2_frame(payload, size, METHOD_HTTP2_CLIENT_FRAMES)) {
         struct l7_event *e = bpf_map_lookup_elem(&l7_event_heap, &zero);
         if (!e) {
             return 0;
@@ -291,21 +318,19 @@ int trace_enter_write(void *ctx, __u64 fd, __u16 is_tls, char *buf, __u64 size, 
         COPY_PAYLOAD(e->payload, size, payload);
         send_event(ctx, e, cid, conn);
         return 0;
-    } else if (is_clickhouse_query(payload, size)) {
-        req->protocol = PROTOCOL_CLICKHOUSE;
-    } else if (is_zk_request(payload, total_size)) {
+    } else if (L7_ALLOWED(pinned, PROTOCOL_ZOOKEEPER) && is_zk_request(payload, total_size)) {
         req->protocol = PROTOCOL_ZOOKEEPER;
-    }  else if (is_kafka_request(payload, size, &req->request_id)) {
-        req->protocol = PROTOCOL_KAFKA;
-        struct l7_request *prev_req = bpf_map_lookup_elem(&active_l7_requests, &k);
-        if (prev_req && prev_req->protocol == PROTOCOL_KAFKA) {
-            req->ns = prev_req->ns;
-        }
-    } else if (is_dubbo2_request(payload, size)) {
+    } else if (L7_ALLOWED(pinned, PROTOCOL_DUBBO2) && is_dubbo2_request(payload, size)) {
         req->protocol = PROTOCOL_DUBBO2;
-    } else if (is_dns_request(payload, size, &k.stream_id)) {
+    } else if (L7_ALLOWED(pinned, PROTOCOL_DNS) && is_dns_request(payload, size, &k.stream_id)) {
         req->protocol = PROTOCOL_DNS;
-    } else if (is_foundationdb_request(payload, size)) {
+    } else if (L7_ALLOWED(pinned, PROTOCOL_DNS) && dns_tcp_length_fits(payload, size, 0) &&
+               is_dns_request(payload + DNS_TCP_LENGTH_SIZE, size - DNS_TCP_LENGTH_SIZE, &k.stream_id)) {
+        req->protocol = PROTOCOL_DNS;
+        req->partial = 1; // over TCP: the reply has the length prefix too
+        payload += DNS_TCP_LENGTH_SIZE;
+        size -= DNS_TCP_LENGTH_SIZE;
+    } else if (L7_ALLOWED(pinned, PROTOCOL_FOUNDATIONDB) && is_foundationdb_request(payload, size)) {
         req->protocol = PROTOCOL_FOUNDATIONDB;
     }
 
@@ -316,11 +341,16 @@ int trace_enter_write(void *ctx, __u64 fd, __u16 is_tls, char *buf, __u64 size, 
         req->ns = bpf_ktime_get_ns();
     }
     COPY_PAYLOAD(req->payload, size, payload);
-    // A ClickHouse connection runs one query at a time, so a new Query packet means the
-    // previous exchange is over even if its end was not seen. Keeping the old entry
-    // (BPF_NOEXIST) would drop the new query and later close the old one with the new
-    // query's reply, reporting the connection's idle time as query latency.
-    bpf_map_update_elem(&active_l7_requests, &k, req, req->protocol == PROTOCOL_CLICKHOUSE ? BPF_ANY : BPF_NOEXIST);
+    // These protocols run one exchange at a time on a connection, so a new request means the
+    // previous one is over even if the end of its reply was not seen (its last read filled the
+    // buffer exactly). Keeping the old entry (BPF_NOEXIST) would drop the new request and later
+    // close the old one with the new request's reply, reporting idle time as latency.
+    __u64 flags = BPF_NOEXIST;
+    if (req->protocol == PROTOCOL_CLICKHOUSE || req->protocol == PROTOCOL_POSTGRES || req->protocol == PROTOCOL_MYSQL ||
+        req->protocol == PROTOCOL_REDIS || req->protocol == PROTOCOL_MEMCACHED) {
+        flags = BPF_ANY;
+    }
+    bpf_map_update_elem(&active_l7_requests, &k, req, flags);
     return 0;
 }
 
@@ -416,13 +446,38 @@ int trace_exit_read(void *ctx, __u64 id, __u32 pid, __u16 is_tls, long int ret) 
     e->statement_id = 0;
     e->payload_size = 0;
 
-    if (is_rabbitmq_consume(payload, ret)) {
+    __u8 pinned = conn->protocol[is_tls ? 1 : 0];
+
+    struct read_tail tail = {};
+    if (!requested || read_size < requested) {
+        char *src = 0;
+        if (!iovlen) {
+            src = read_buf;
+        } else if (read_size <= MAX_PAYLOAD_SIZE) { // the copy holds the whole read
+            src = payload;
+        }
+        if (src && read_size >= sizeof(tail.b)) {
+            __u64 off = read_size - sizeof(tail.b);
+            if (iovlen) {
+                off &= MAX_PAYLOAD_SIZE - 1;
+            }
+            if (!bpf_probe_read(tail.b, sizeof(tail.b), src + off)) {
+                tail.end = sizeof(tail.b);
+            }
+        } else if (src) { // a short read: its bytes are at the start (the rest is not used)
+            if (!bpf_probe_read(tail.b, sizeof(tail.b), src)) {
+                tail.end = read_size;
+            }
+        }
+    }
+
+    if (L7_ALLOWED(pinned, PROTOCOL_RABBITMQ) && is_rabbitmq_consume(payload, ret)) {
         e->protocol = PROTOCOL_RABBITMQ;
         e->method = METHOD_CONSUME;
         send_event(ctx, e, cid, conn);
         return 0;
     }
-    if (nats_method(payload, ret) == METHOD_CONSUME) {
+    if (L7_ALLOWED(pinned, PROTOCOL_NATS) && nats_method(payload, ret) == METHOD_CONSUME) {
         e->protocol = PROTOCOL_NATS;
         e->method = METHOD_CONSUME;
         send_event(ctx, e, cid, conn);
@@ -432,25 +487,83 @@ int trace_exit_read(void *ctx, __u64 id, __u32 pid, __u16 is_tls, long int ret) 
     struct l7_request *req = bpf_map_lookup_elem(&active_l7_requests, &k);
     int response = 0;
     if (!req) {
-        if (is_dns_response(payload, ret, &k.stream_id, &e->status)) {
+        __s32 correlation_id = 0;
+        if (L7_ALLOWED(pinned, PROTOCOL_KAFKA) && kafka_response_header(payload, ret, &correlation_id)) {
+            // A read may hold several responses: follow them (up to 5, the producers' default
+            // in-flight limit) while they match requests. Only plain reads: the iovec copy
+            // holds the first MAX_PAYLOAD_SIZE bytes.
+            int matched = 0;
+            __u64 off = 0;
+            #pragma unroll
+            for (int i = 0; i < 5; i++) {
+                __s32 length = 0;
+                if (i == 0) {
+                    length = kafka_response_header(payload, ret, &correlation_id);
+                } else {
+                    if (iovlen || off + sizeof(struct kafka_response_header) > read_size) {
+                        break;
+                    }
+                    length = kafka_response_header(read_buf + off, read_size - off, &correlation_id);
+                }
+                if (!length) {
+                    break;
+                }
+                k.stream_id = KAFKA_STREAM_ID(correlation_id);
+                req = bpf_map_lookup_elem(&active_l7_requests, &k);
+                if (!req || req->protocol != PROTOCOL_KAFKA || req->request_id != correlation_id) {
+                    break;
+                }
+                e->protocol = PROTOCOL_KAFKA;
+                e->duration = bpf_ktime_get_ns() - req->ns;
+                e->payload_size = req->payload_size;
+                COPY_PAYLOAD(e->payload, req->payload_size, req->payload);
+                bpf_map_delete_elem(&active_l7_requests, &k);
+                send_event(ctx, e, cid, conn);
+                matched = 1;
+                off += 4 + (__u64)length;
+            }
+            if (matched) {
+                if (pinned == PROTOCOL_UNKNOWN) {
+                    conn->protocol[is_tls ? 1 : 0] = PROTOCOL_KAFKA;
+                }
+                return 0;
+            }
+            req = 0;
+            k.stream_id = -1;
+        }
+        __u64 dns_off = 0;
+        int dns = 0;
+        if (L7_ALLOWED(pinned, PROTOCOL_DNS)) {
+            if (dns_tcp_length_fits(payload, ret, 1) &&
+                is_dns_response(payload + DNS_TCP_LENGTH_SIZE, ret - DNS_TCP_LENGTH_SIZE, &k.stream_id, &e->status)) {
+                dns = 1;
+                dns_off = DNS_TCP_LENGTH_SIZE;
+            } else if (is_dns_response(payload, ret, &k.stream_id, &e->status)) {
+                dns = 1;
+            }
+        }
+        if (dns) {
             req = bpf_map_lookup_elem(&active_l7_requests, &k);
-            if (!req) {
+            if (!req || req->protocol != PROTOCOL_DNS || req->partial != (dns_off ? 1 : 0)) {
                 return 0;
             }
             e->protocol = PROTOCOL_DNS;
             e->duration = bpf_ktime_get_ns() - req->ns;
-            e->payload_size = ret;
-            COPY_PAYLOAD(e->payload, ret, payload);
+            __u64 dns_size = ret - dns_off;
+            e->payload_size = dns_size;
+            COPY_PAYLOAD(e->payload, dns_size, payload + dns_off);
             send_event(ctx, e, cid, conn);
             bpf_map_delete_elem(&active_l7_requests, &k);
             return 0;
-        } else if (is_cassandra_response(payload, ret, &k.stream_id, &e->status)) {
+        }
+        k.stream_id = -1;
+        if (L7_ALLOWED(pinned, PROTOCOL_CASSANDRA) && is_cassandra_response(payload, ret, &k.stream_id, &e->status)) {
             req = bpf_map_lookup_elem(&active_l7_requests, &k);
-            if (!req) {
+            if (!req || req->protocol != PROTOCOL_CASSANDRA) {
                 return 0;
             }
             response = 1;
-        } else if (looks_like_http2_frame(payload, ret, METHOD_HTTP2_SERVER_FRAMES)) {
+        } else if (L7_ALLOWED(pinned, PROTOCOL_HTTP2) && looks_like_http2_frame(payload, ret, METHOD_HTTP2_SERVER_FRAMES)) {
             e->protocol = PROTOCOL_HTTP2;
             e->method = METHOD_HTTP2_SERVER_FRAMES;
             e->duration = bpf_ktime_get_ns();
@@ -469,43 +582,75 @@ int trace_exit_read(void *ctx, __u64 id, __u32 pid, __u16 is_tls, long int ret) 
     if (e->protocol == PROTOCOL_HTTP) {
         response = is_http_response(payload, &e->status);
     } else if (e->protocol == PROTOCOL_POSTGRES) {
-        response = is_postgres_response(payload, ret, &e->status);
+        __u8 flags = req->partial;
+        response = postgres_response(payload, ret, &tail, &flags);
+        req->partial = flags;
+        if (!response) {
+            return 0; // keeping the query in the map until ReadyForQuery
+        }
+        e->status = (flags & POSTGRES_FLAG_FAILED) ? STATUS_FAILED : STATUS_OK;
         if (req->request_type == POSTGRES_FRAME_PARSE) {
             e->method = METHOD_STATEMENT_PREPARE;
         }
     } else if (e->protocol == PROTOCOL_REDIS) {
-        response = is_redis_response(payload, ret, &e->status);
+        // req->partial: 0 before the reply, then 1 (ok) or 2 (failed) while it spans reads.
+        if (!req->partial) {
+            if (!redis_reply_type(payload, &e->status)) {
+                bpf_map_delete_elem(&active_l7_requests, &k);
+                return 0;
+            }
+            req->partial = e->status == STATUS_FAILED ? 2 : 1;
+        }
+        if (tail.end < 2 || TAIL_AT(&tail, 2) != '\r' || TAIL_AT(&tail, 1) != '\n') {
+            return 0; // keeping the query in the map
+        }
+        e->status = req->partial == 2 ? STATUS_FAILED : STATUS_OK;
+        response = 1;
     } else if (e->protocol == PROTOCOL_MEMCACHED) {
-        response = is_memcached_response(payload, ret, &e->status);
+        // req->partial: 0 before the reply, then 1 (ok), 2 (failed) or 3 (VALUE, ends with END).
+        if (!req->partial) {
+            int r = memcached_reply_type(payload, ret, &e->status);
+            if (!r) {
+                bpf_map_delete_elem(&active_l7_requests, &k);
+                return 0;
+            }
+            req->partial = r == 2 ? 3 : (e->status == STATUS_FAILED ? 2 : 1);
+        }
+        if (tail.end < 2 || TAIL_AT(&tail, 2) != '\r' || TAIL_AT(&tail, 1) != '\n') {
+            return 0; // keeping the query in the map
+        }
+        if (req->partial == 3 && (tail.end < 5 || TAIL_AT(&tail, 5) != 'E' || TAIL_AT(&tail, 4) != 'N' || TAIL_AT(&tail, 3) != 'D')) {
+            return 0;
+        }
+        e->status = req->partial == 2 ? STATUS_FAILED : STATUS_OK;
+        response = 1;
     } else if (e->protocol == PROTOCOL_MYSQL) {
-        response = is_mysql_response(payload, ret, req->request_type, &e->statement_id, &e->status);
+        if (req->partial) { // in a result set
+            if (!mysql_result_set_end(&tail)) {
+                return 0;
+            }
+            e->status = STATUS_OK;
+            response = 1;
+        } else {
+            response = is_mysql_response(payload, ret, req->request_type, &e->statement_id, &e->status);
+            if (response == 2 && !mysql_result_set_end(&tail)) {
+                req->partial = 1;
+                return 0; // keeping the query in the map until the end of the result set
+            }
+        }
         if (req->request_type == MYSQL_COM_STMT_PREPARE) {
             e->method = METHOD_STATEMENT_PREPARE;
         }
     } else if (e->protocol == PROTOCOL_MONGO) {
-        response = is_mongo_response(payload, ret, req->partial);
+        response = is_mongo_response(payload, ret, req->partial, &e->status);
         if (response == 2) { // partial
             req->partial = 1;
             return 0; // keeping the query in the map
         }
-    } else if (e->protocol == PROTOCOL_KAFKA) {
-        response = is_kafka_response(payload, req->request_id);
     } else if (e->protocol == PROTOCOL_CLICKHOUSE) {
-        // The reply ends with its last packet, so only a read that drained the socket (it
-        // returned less than asked for, or the size asked for is unknown) can hold the end.
-        __u8 last = 0xff;
-        if (!requested || read_size < requested) {
-            if (!iovlen) {
-                if (bpf_probe_read(&last, sizeof(last), read_buf + read_size - 1)) {
-                    last = 0xff;
-                }
-            } else if (read_size <= MAX_PAYLOAD_SIZE) { // the copy holds the whole read
-                __u64 i = (read_size - 1) & (MAX_PAYLOAD_SIZE - 1);
-                if (bpf_probe_read(&last, sizeof(last), payload + i)) {
-                    last = 0xff;
-                }
-            }
-        }
+        // The reply ends with its last packet, so only a read that drained the socket can hold
+        // the end.
+        __u8 last = tail.end ? TAIL_AT(&tail, 1) : 0xff;
         response = is_clickhouse_response(payload, ret, last, &e->status);
         if (!response) {
             return 0; // keeping the query in the map
@@ -527,6 +672,10 @@ int trace_exit_read(void *ctx, __u64 id, __u32 pid, __u16 is_tls, long int ret) 
     bpf_map_delete_elem(&active_l7_requests, &k);
     if (!response) {
         return 0;
+    }
+    // A request that got a response of its own protocol confirms the connection's protocol.
+    if (pinned == PROTOCOL_UNKNOWN) {
+        conn->protocol[is_tls ? 1 : 0] = e->protocol;
     }
     e->duration = bpf_ktime_get_ns() - req->ns;
     send_event(ctx, e, cid, conn);

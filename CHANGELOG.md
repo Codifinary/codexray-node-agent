@@ -4,6 +4,56 @@ All notable changes to the Codexray Node Agent are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.2] — 2026-12-10
+
+### Fixed
+- **Kafka traffic reported as ZooKeeper and HTTP/2, and Kafka requests lost.** Every write ran
+  the whole protocol-check chain, in an order where HTTP/2 and ZooKeeper came before Kafka.
+  Kafka clients number requests from 0 on each connection, and those with a correlation id up to
+  19 also fit the ZooKeeper request check: they were lost, or reported as ZooKeeper when the reply
+  happened to parse as one (NA prod: 0.25 ZooKeeper requests/s to a Kafka broker, about the rate
+  of new connections). Some Kafka writes fit the loose HTTP/2 frame check (about 2% of arbitrary
+  bytes), which also put HTTP series on ClickHouse's native port. A new eBPF test
+  (`TestL7ProtocolDetection`, `L7_EBPF_TEST=1`, root) sends 30 Kafka and 10 ZooKeeper requests
+  and one HTTP/2-shaped write: 1.7.1 reports 9 Kafka and 1 HTTP/2 on the Kafka connection; this
+  build reports 30 Kafka, 10 ZooKeeper and nothing else.
+  - The Kafka check also requires the request header's client_id (a nullable STRING: -1, or 1-255
+    bytes starting with a printable character), accepts correlation id 0, and runs before the
+    HTTP/2 and ZooKeeper checks (ClickHouse moves with it). A ZooKeeper request has 0 where
+    client_id's length would be. Kafka clients that send an empty client_id are not detected.
+  - A connection's protocol is pinned once one of its requests gets a matching response
+    (`struct connection` gains `protocol[2]`, plain and TLS, mirrored by `ebpftracer.Connection`).
+    After that only that protocol is looked for on writes and reads; HTTP/1 may still upgrade to
+    HTTP/2. Connections whose protocol never gets a matched response (HTTP/2, RabbitMQ, NATS
+    publishes) are checked as before.
+- **Replies that span reads, and other per-protocol gaps.** A reply used to be judged by the
+  first bytes of one read. Requests now stay open until the end of their reply, found in the last
+  bytes of a read that drained the socket (it returned less than asked for). New eBPF test
+  `TestL7Protocols` (`L7_EBPF_TEST=1`, root) runs 23 exchanges through the tracer: 1.7.1 fails 18.
+  - **Postgres:** a statement ends at ReadyForQuery. INSERT/UPDATE/DELETE sent by pgx (Bind,
+    Describe, Execute, Sync; reply BindComplete, NoData, ...) were never reported, and latency
+    stopped at the first message. Failed if a read starts with ErrorResponse (after any
+    Parse/Bind/CloseComplete or NoData) or ReadyForQuery reports a failed transaction; an error
+    after rows in the same read is not seen.
+  - **Redis:** a reply ends with CRLF at the end of a drained read (large replies were dropped;
+    the end check read byte 1021 of longer reads). RESP3 types are recognised; `!` is a failure.
+    A pipeline in one write still counts as one request.
+  - **Memcached:** `END` (miss) is a reply; a `VALUE` reply ends with `END\r\n`.
+  - **MySQL:** a result set ends with its EOF (or CLIENT_DEPRECATE_EOF OK) packet, not its first
+    packet.
+  - **MongoDB:** `ok: 0` as the first field of the reply marks it failed (status was unknown);
+    write errors and compressed replies are not read.
+  - **Cassandra:** protocol v3, and v5 frames (uncompressed) are recognised; v4 only before.
+  - **Kafka:** each in-flight request is kept under its correlation id, and up to 5 responses in
+    one read are matched (one per connection before). Status stays unknown.
+  - **HTTP/1:** the method must be followed by a space.
+  - **DNS over TCP:** the 2-byte length prefix is handled.
+  - Postgres, MySQL, Redis and Memcached join ClickHouse in replacing a pending request with the
+    next one on the connection (BPF_ANY), so a reply whose end was missed cannot block the
+    connection's later requests.
+  - The read programs grow from about 2,900 to 4,026 instructions; loops are written out so that
+    nothing depends on the compiler unrolling them.
+
 ## [1.7.1] — 2026-12-10
 
 ClickHouse L7 metrics and spans match the server (PR #67). Checked on DR against

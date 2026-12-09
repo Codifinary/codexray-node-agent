@@ -162,10 +162,13 @@ type ConnectionId struct {
 	_   uint32
 }
 
+// Connection mirrors struct connection in ebpf/tcp/state.c; the sizes must match.
 type Connection struct {
 	Timestamp     uint64
 	BytesSent     uint64
 	BytesReceived uint64
+	Protocol      [2]uint8 // L7 protocol confirmed on the connection, plain and TLS; set by eBPF
+	_             [6]uint8
 }
 
 type perfMap struct {

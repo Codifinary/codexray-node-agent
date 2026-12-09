@@ -48,17 +48,21 @@ int is_memcached_query(char *buf, __u64 buf_size) {
     return 0;
 }
 
+// Returns 1 if buf starts with a memcached text reply, setting *status; 2 for VALUE (get, gets,
+// gat, gats), whose reply ends with "END\r\n". Other replies are one line ending with CRLF. Both
+// can span reads (see trace_exit_read).
 static __always_inline
-int is_memcached_response(char *buf, __u64 buf_size, __s32 *status) {
+int memcached_reply_type(char *buf, __u64 buf_size, __s32 *status) {
     char r[3];
-    bpf_read(buf, r);
-    char end[2];
-    TRUNCATE_PAYLOAD_SIZE(buf_size);
-    bpf_read(buf+buf_size-2, end);
-    if (end[0] != '\r' || end[1] != '\n') {
+    if (buf_size < 3) {
         return 0;
     }
+    bpf_read(buf, r);
     if (r[0] == 'V' && r[1] == 'A' && r[2] == 'L') { //VALUE
+        *status = STATUS_OK;
+        return 2;
+    }
+    if (r[0] == 'E' && r[1] == 'N' && r[2] == 'D') { //END: get with no key found
         *status = STATUS_OK;
         return 1;
     }
