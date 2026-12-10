@@ -125,9 +125,10 @@ type Container struct {
 
 	processes map[uint32]*Process
 
-	startedAt time.Time
-	zombieAt  time.Time
-	restarts  int
+	startedAt      time.Time
+	firstStartedAt time.Time // not moved by restarts, so a crash-looping container stays old enough to report
+	zombieAt       time.Time
+	restarts       int
 
 	delays      Delays
 	delaysByPid map[uint32]Delays
@@ -255,6 +256,32 @@ func (c *Container) Dead(now time.Time) bool {
 	return !c.zombieAt.IsZero() && now.Sub(c.zombieAt) > gcInterval
 }
 
+// youngerThanLocked reports whether the container ran for less than minAge (0 disables the check).
+func (c *Container) youngerThanLocked(minAge time.Duration, now time.Time) bool {
+	if minAge <= 0 {
+		return false
+	}
+	// Fall back to cgroup mtime when taskstats hasn't populated a start (PID-vs-TGID races, restricted
+	// netlink caps, missing CONFIG_TASKSTATS_NETLINK); otherwise such a container would never report.
+	started := c.firstStartedAt
+	if started.IsZero() && c.cgroup != nil {
+		started = c.cgroup.CreatedAt()
+	}
+	if started.IsZero() {
+		return false
+	}
+	end := now
+	if !c.zombieAt.IsZero() && c.zombieAt.Before(end) {
+		end = c.zombieAt
+	}
+	return end.Sub(started) < minAge
+}
+
+// reportsInfoLocked keeps a container whose last process exited from reading as running until gc.
+func (c *Container) reportsInfoLocked() bool {
+	return c.zombieAt.IsZero() && (c.metadata.image != "" || c.metadata.systemdTriggeredBy != "")
+}
+
 func (c *Container) Describe(ch chan<- *prometheus.Desc) {
 	// some fixed metric description is required here to register/unregister the collector correctly
 	ch <- prometheus.NewDesc("container", "", nil, nil)
@@ -266,27 +293,11 @@ func (c *Container) Collect(ch chan<- prometheus.Metric) {
 	c.lock.Lock()
 	defer c.lock.Unlock()
 
-	if minAge := *flags.MinContainerAge; minAge > 0 {
-		// Fall back to cgroup mtime when taskstats hasn't populated startedAt
-		// (PID-vs-TGID races, restricted netlink caps, missing CONFIG_TASKSTATS_NETLINK).
-		// Without this, every container whose first taskstats lookup failed would be
-		// permanently filtered, dropping all of its metrics — not just for ~30s.
-		started := c.startedAt
-		if started.IsZero() {
-			started = c.cgroup.CreatedAt()
-		}
-		if !started.IsZero() {
-			end := time.Now()
-			if !c.zombieAt.IsZero() && c.zombieAt.Before(end) {
-				end = c.zombieAt
-			}
-			if end.Sub(started) < minAge {
-				return
-			}
-		}
+	if c.youngerThanLocked(*flags.MinContainerAge, time.Now()) {
+		return
 	}
 
-	if c.metadata.image != "" || c.metadata.systemdTriggeredBy != "" {
+	if c.reportsInfoLocked() {
 		ch <- containerInfoMetric(c.metadata)
 	}
 
@@ -604,7 +615,7 @@ func processStartTime(pid uint32, allowFallback bool) (time.Time, string, bool) 
 // process means the container restarted.
 func (c *Container) updateStartedAtLocked(begin time.Time) (restarted bool) {
 	if c.startedAt.IsZero() {
-		c.startedAt = begin
+		c.startedAt, c.firstStartedAt = begin, begin
 		return false
 	}
 	min := begin
