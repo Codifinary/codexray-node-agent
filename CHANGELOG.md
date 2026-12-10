@@ -4,6 +4,19 @@ All notable changes to the Codexray Node Agent are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+- **The agent's own telemetry stays local.** Of the ~60 `node_agent_*` families (dogstatsd,
+  profiling, cgroup, eBPF queue and spool gauges; ~150 series per node), only `node_agent_info`
+  (node identity, agent version) and `node_agent_uptime_seconds` (node status) are remote-written;
+  they are the only ones the backend reads. The rest stay on the local `/metrics` endpoint for
+  debugging, like `go_*`, `process_*` and `promhttp_*` since 1.7.0. On NA prod the unsent families
+  were ~4.5k samples/s and ~90k series that nothing read (codexray-mainv2, UI, alert engine, RCA,
+  MCP and prod's alert rules and dashboards checked). New `node_agent_*` families are local-only
+  unless added to `sentSelfMetrics` in `prom/remote_writer.go`. Until this ships, NA prod drops
+  them at the collector (codexray-infra #112); remove those rules after the rollout.
+
 ## [1.7.2] — 2026-12-10
 
 ### Fixed

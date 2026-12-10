@@ -792,11 +792,26 @@ func addTimeseries(wr *prompb.WriteRequest, m *dto.Metric, labels map[string]str
 
 // localOnlyPrefixes are the agent's own Go runtime, process and promhttp metrics. They stay
 // on the local /metrics endpoint for debugging but are not sent: the backend does not read
-// them, and node_agent_* already reports the agent's memory and CPU. They were about 50
-// series per agent, a quarter of a node-only agent's series.
+// them. They were about 50 series per agent, a quarter of a node-only agent's series.
 var localOnlyPrefixes = []string{"go_", "process_", "promhttp_"}
 
+// selfMetricPrefix marks the agent's own telemetry (dogstatsd, profiling, cgroup, eBPF queue,
+// spool gauges: ~60 families, ~150 series per node). Only the families the backend reads are
+// sent: node_agent_info (node identity, agent version) and node_agent_uptime_seconds (node
+// status). The rest stay on the local /metrics endpoint for debugging; on NA prod they were
+// ~4.5k samples/s and ~90k series that nothing read. New node_agent_* families are local-only
+// unless added here.
+const selfMetricPrefix = "node_agent_"
+
+var sentSelfMetrics = map[string]bool{
+	"node_agent_info":           true,
+	"node_agent_uptime_seconds": true,
+}
+
 func localOnly(name string) bool {
+	if strings.HasPrefix(name, selfMetricPrefix) {
+		return !sentSelfMetrics[name]
+	}
 	for _, p := range localOnlyPrefixes {
 		if strings.HasPrefix(name, p) {
 			return true
