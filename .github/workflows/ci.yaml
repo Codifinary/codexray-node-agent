@@ -5,7 +5,7 @@ name: CI - Build, Test, Lint
 on:
   pull_request:
     branches:
-      - '*'  # Any branch
+      - '**'  # Any branch, including ones with a slash such as feature/x
 # -------------------------------------
 # Environment Variables (from GitHub Settings → Secrets and variables → Actions → Variables)
 # Required vars: GO_VERSION, BINARY_NAME
@@ -60,6 +60,10 @@ jobs:
       # Build the Go project
       - name: Build
         run: go build -o ${{ env.BINARY_NAME }} .
+
+      # Run the tests with the race detector (the eBPF tests skip unless VM is set)
+      - name: Test
+        run: go test -race ./...
 
       # Archive the built binary as an artifact
       - name: Archive production artifacts
