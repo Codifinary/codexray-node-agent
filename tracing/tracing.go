@@ -8,7 +8,6 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
-	"math/rand"
 	"time"
 
 	"github.com/codifinary/codexray-node-agent/common"
@@ -83,23 +82,13 @@ type Tracer struct {
 	otel trace.Tracer
 }
 
-func shouldSample() bool {
-	if samplingRate >= 1.0 {
-		return true
-	}
-	if samplingRate <= 0.0 {
-		return false
-	}
-
-	return rand.Float64() < samplingRate
-}
-
 func GetContainerTracer(containerId string) *Tracer {
 	if !initialized {
 		return &Tracer{otel: nil}
 	}
 	provider := sdktrace.NewTracerProvider(
 		batcher,
+		sdktrace.WithSampler(newThresholdSampler(samplingRate)),
 		sdktrace.WithResource(resource.NewWithAttributes(
 			semconv.SchemaURL,
 			append(
@@ -130,13 +119,11 @@ func (t *Trace) createSpan(name string, duration time.Duration, error bool, attr
 		return
 	}
 	end := time.Now()
-
-	if !shouldSample() {
+	start := end.Add(-duration)
+	_, span := t.tracer.otel.Start(context.Background(), name, trace.WithTimestamp(start), trace.WithSpanKind(trace.SpanKindClient))
+	if !span.IsRecording() {
 		return
 	}
-
-	start := end.Add(-duration)
-	_, span := t.tracer.otel.Start(nil, name, trace.WithTimestamp(start), trace.WithSpanKind(trace.SpanKindClient))
 	span.SetAttributes(attrs...)
 	span.SetAttributes(t.commonAttrs...)
 	if error {

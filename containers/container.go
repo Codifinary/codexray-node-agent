@@ -127,6 +127,7 @@ type Container struct {
 
 	startedAt      time.Time
 	firstStartedAt time.Time // not moved by restarts, so a crash-looping container stays old enough to report
+	countersStart  time.Time // when its cgroup counters started counting; never moved later, or it would read as a reset
 	zombieAt       time.Time
 	restarts       int
 
@@ -303,18 +304,19 @@ func (c *Container) Collect(ch chan<- prometheus.Metric) {
 
 	ch <- counter(metrics.Restarts, float64(c.restarts))
 
+	since := c.countersStartLocked()
 	if cpu := c.cgroup.CpuStat(); cpu != nil {
 		if cpu.LimitCores > 0 {
 			ch <- gauge(metrics.CPULimit, cpu.LimitCores)
 		}
-		ch <- counter(metrics.CPUUsage, cpu.UsageSeconds)
-		ch <- counter(metrics.ThrottledTime, cpu.ThrottledTimeSeconds)
+		ch <- counterSince(metrics.CPUUsage, cpu.UsageSeconds, since)
+		ch <- counterSince(metrics.ThrottledTime, cpu.ThrottledTimeSeconds, since)
 	}
 
 	if taskstatsClient != nil {
 		c.updateDelays()
-		ch <- counter(metrics.CPUDelay, float64(c.delays.cpu)/float64(time.Second))
-		ch <- counter(metrics.DiskDelay, float64(c.delays.disk)/float64(time.Second))
+		ch <- counterSince(metrics.CPUDelay, float64(c.delays.cpu)/float64(time.Second), since)
+		ch <- counterSince(metrics.DiskDelay, float64(c.delays.disk)/float64(time.Second), since)
 	}
 
 	if s := c.cgroup.MemoryStat(); s != nil {
@@ -326,12 +328,12 @@ func (c *Container) Collect(ch chan<- prometheus.Metric) {
 	}
 
 	if psi := c.cgroup.PSI(); psi != nil {
-		ch <- counter(metrics.PsiCPU, psi.CPUSecondsSome, "some")
-		ch <- counter(metrics.PsiCPU, psi.CPUSecondsFull, "full")
-		ch <- counter(metrics.PsiMemory, psi.MemorySecondsSome, "some")
-		ch <- counter(metrics.PsiMemory, psi.MemorySecondsFull, "full")
-		ch <- counter(metrics.PsiIO, psi.IOSecondsSome, "some")
-		ch <- counter(metrics.PsiIO, psi.IOSecondsFull, "full")
+		ch <- counterSince(metrics.PsiCPU, psi.CPUSecondsSome, since, "some")
+		ch <- counterSince(metrics.PsiCPU, psi.CPUSecondsFull, since, "full")
+		ch <- counterSince(metrics.PsiMemory, psi.MemorySecondsSome, since, "some")
+		ch <- counterSince(metrics.PsiMemory, psi.MemorySecondsFull, since, "full")
+		ch <- counterSince(metrics.PsiIO, psi.IOSecondsSome, since, "some")
+		ch <- counterSince(metrics.PsiIO, psi.IOSecondsFull, since, "full")
 	}
 
 	if c.oomKills > 0 {
@@ -1627,6 +1629,31 @@ func resolveFd(pid uint32, fd uint64) (mntId string, logPath string) {
 
 func counter(desc *prometheus.Desc, value float64, labelValues ...string) prometheus.Metric {
 	return prometheus.MustNewConstMetric(desc, prometheus.CounterValue, value, labelValues...)
+}
+
+// counterSince is a counter that started at since, so a first reading is spread over the time it covers; a
+// plain counter when since is unknown.
+func counterSince(desc *prometheus.Desc, value float64, since time.Time, labelValues ...string) prometheus.Metric {
+	if since.IsZero() {
+		return counter(desc, value, labelValues...)
+	}
+	return prometheus.MustNewConstMetricWithCreatedTimestamp(desc, prometheus.CounterValue, value, since, labelValues...)
+}
+
+// countersStartLocked is when the container's cgroup counters started: its cgroup's creation, or its first
+// process's start when earlier or the cgroup's is unknown.
+func (c *Container) countersStartLocked() time.Time {
+	if !c.countersStart.IsZero() {
+		return c.countersStart
+	}
+	c.countersStart = c.firstStartedAt
+	if c.cgroup == nil {
+		return c.countersStart
+	}
+	if created := c.cgroup.CreatedAt(); !created.IsZero() && (c.countersStart.IsZero() || created.Before(c.countersStart)) {
+		c.countersStart = created
+	}
+	return c.countersStart
 }
 
 // containerInfoMetric is container_info; its label values follow metrics.ContainerInfo's labels.
