@@ -4,6 +4,39 @@ All notable changes to the Codexray Node Agent are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.3] — 2026-12-13
+
+### Fixed
+- **TCP byte counters stuck at 0 when L7 metrics and traces are off.** Connection bytes
+  (`container_net_tcp_bytes_sent_total`, `container_net_tcp_bytes_received_total`) are counted
+  only by the read/write syscall eBPF programs, and 1.7.0 stopped attaching those when
+  `EBPF_L7_METRICS_ENABLED` and `EBPF_L7_TRACES_ENABLED` are both false (or
+  `--disable-l7-tracing` is set). Every byte series then reported 0 while connects, retransmits
+  and latency kept working, so traffic volume vanished from the service map and dependencies.
+  - With L7 off the programs now stay attached in a bytes-only mode (`l7_config` map, set by the
+    tracer before any program is attached): they add the connection's bytes and return. No L7
+    request is kept and no event is sent to userspace; TLS uprobes stay off. With L7 on nothing
+    changes. If the mode cannot be set, the programs are left unattached, as in 1.7.0–1.7.2.
+  - Outbound connections open before the agent started are counted too, as with L7 on.
+  - No new series: the byte series were exported before, at 0.
+  - DR, 4 nodes, L7 off: 1.7.2 reports 0 bytes; this build reports ~144 MB/min sent and
+    ~110 MB/min received on the same ~104 series as 1.7.2 with L7 on, and no L7 series.
+  - Cost: the programs run inside every read/write syscall on the node, so the cost is charged
+    to the workloads, not the agent. Measured with BPF run-time stats on a DR node: bytes-only
+    `sys_exit_read` 235 ns and `sys_enter_write` 463 ns per call (full L7: 545 ns and 987 ns);
+    all eBPF programs together 3.3 ms of CPU per second (1.7.2 with L7 on: 4.2 ms). Compared with
+    1.7.2 with L7 off, a node pays roughly 0.25–0.5 µs per read/write syscall on any file
+    descriptor (one map lookup when it is not a tracked connection).
+  - Embedded programs are checked in CI against the 4,096-instruction limit of kernels before
+    5.2 (`TestEmbeddedProgramsFitOldKernels`; read-exit programs are now 4,089;
+    `sys_enter_sendmmsg` was already 5,915 and may not grow), and the bytes-only program list
+    against the program (`TestL7SyscallProgramsListed`).
+
+### Known
+- `readv`/`recvmsg` reads count the size of the buffers passed, not the bytes read, and writes
+  count the bytes requested; only the first 32 iovecs are counted. This is the same as with L7 on
+  and older releases.
+
 ## [1.7.2] — 2026-12-10
 
 ### Fixed

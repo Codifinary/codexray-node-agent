@@ -154,6 +154,23 @@ struct user_msghdr {
     __u32 msg_flags;
 };
 
+// l7_config[0] is set to 1 by the tracer when L7 metrics and traces are both off. The read
+// and write programs then only count connection bytes (container_net_tcp_bytes_*_total) and
+// return: no request is parsed, kept or sent to userspace.
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(key_size, sizeof(__u32));
+    __uint(value_size, sizeof(__u32));
+    __uint(max_entries, 1);
+} l7_config SEC(".maps");
+
+static inline __attribute__((__always_inline__))
+int l7_bytes_only() {
+    __u32 zero = 0;
+    __u32 *v = bpf_map_lookup_elem(&l7_config, &zero);
+    return v && *v;
+}
+
 static inline __attribute__((__always_inline__))
 void send_event(void *ctx, struct l7_event *e, struct connection_id cid, struct connection *conn) {
     e->connection_timestamp = conn->timestamp;
@@ -222,6 +239,9 @@ int trace_enter_write(void *ctx, __u64 fd, __u16 is_tls, char *buf, __u64 size, 
 
     if (!is_tls) {
         __sync_fetch_and_add(&conn->bytes_sent, total_size);
+    }
+    if (l7_bytes_only()) {
+        return 0;
     }
 
     struct l7_request *req = bpf_map_lookup_elem(&l7_request_heap, &zero);
@@ -434,6 +454,9 @@ int trace_exit_read(void *ctx, __u64 id, __u32 pid, __u16 is_tls, long int ret) 
 
     if (!is_tls) {
         __sync_fetch_and_add(&conn->bytes_received, total_size);
+    }
+    if (l7_bytes_only()) {
+        return 0;
     }
 
     struct l7_event *e = bpf_map_lookup_elem(&l7_event_heap, &zero);
