@@ -4,6 +4,26 @@ All notable changes to the Codexray Node Agent are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.3] — 2026-12-13
+
+### Fixed
+- **TCP byte counters stuck at 0 when L7 metrics and traces are off.** Connection bytes
+  (`container_net_tcp_bytes_sent_total`, `container_net_tcp_bytes_received_total`) are counted
+  only by the read/write syscall eBPF programs, and 1.7.0 stopped attaching those when
+  `EBPF_L7_METRICS_ENABLED` and `EBPF_L7_TRACES_ENABLED` are both false (or
+  `--disable-l7-tracing` is set). Every byte series then reported 0 while connects, retransmits
+  and latency kept working, so traffic volume vanished from the service map and dependencies.
+  - With L7 off the programs now stay attached in a bytes-only mode (`l7_config` map, set by the
+    tracer at start): they add the connection's bytes and return. Nothing is parsed, kept or sent
+    to userspace, and TLS uprobes stay off. With L7 on nothing changes.
+  - Connections open before the agent started are counted too, as with L7 on.
+  - If the mode cannot be set, the programs are left unattached, as in 1.7.0–1.7.2.
+  - DR, 4 nodes, L7 off: 1.7.2 reports 0 bytes; this build reports ~144 MB/min sent and
+    ~110 MB/min received on the same ~104 series as 1.7.2 with L7 on, and no L7 series. Agent CPU
+    18–22m (L7 on: 24–30m). No new series: the byte series were exported before, at 0.
+  - Read-exit programs grow from 4,026 to 4,089 instructions (pre-5.2 kernels cap a program at
+    4,096).
+
 ## [1.7.2] — 2026-12-10
 
 ### Fixed

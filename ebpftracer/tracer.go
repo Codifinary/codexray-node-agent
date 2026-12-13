@@ -240,6 +240,17 @@ func (t *Tracer) ebpf(ch chan<- Event) error {
 	}
 	t.collection = c
 
+	// With L7 off the read/write programs stay attached in bytes-only mode: they are the only
+	// source of container_net_tcp_bytes_{sent,received}_total. If the mode cannot be set they
+	// are not attached, as before (byte counters stay at 0, nothing is parsed).
+	skipL7Syscalls := false
+	if t.disableL7Tracing {
+		if err := t.collection.Maps["l7_config"].Update(uint32(0), uint32(1), ebpf.UpdateAny); err != nil {
+			klog.Warningln("failed to enable bytes-only mode for the L7 programs, TCP byte counters will be 0:", err)
+			skipL7Syscalls = true
+		}
+	}
+
 	perfMaps := []perfMap{
 		{name: "proc_events", typ: perfMapTypeProcEvents, perCPUBufferSizePages: 4},
 		{name: "tcp_listen_events", typ: perfMapTypeTCPEvents, perCPUBufferSizePages: 4},
@@ -265,15 +276,8 @@ func (t *Tracer) ebpf(ch chan<- Event) error {
 
 	for _, programSpec := range collectionSpec.Programs {
 		program := t.collection.Programs[programSpec.Name]
-		if t.disableL7Tracing {
-			switch programSpec.Name {
-			case "sys_enter_writev", "sys_enter_write", "sys_enter_sendto", "sys_enter_sendmsg", "sys_enter_sendmmsg":
-				continue
-			case "sys_enter_read", "sys_enter_readv", "sys_enter_recvfrom", "sys_enter_recvmsg":
-				continue
-			case "sys_exit_read", "sys_exit_readv", "sys_exit_recvfrom", "sys_exit_recvmsg":
-				continue
-			}
+		if skipL7Syscalls && l7SyscallPrograms[programSpec.Name] {
+			continue
 		}
 		var l link.Link
 		switch programSpec.Type {
@@ -299,6 +303,13 @@ func (t *Tracer) ebpf(ch chan<- Event) error {
 	}
 
 	return nil
+}
+
+// l7SyscallPrograms are the read/write programs that parse L7 requests and count connection bytes.
+var l7SyscallPrograms = map[string]bool{
+	"sys_enter_writev": true, "sys_enter_write": true, "sys_enter_sendto": true, "sys_enter_sendmsg": true, "sys_enter_sendmmsg": true,
+	"sys_enter_read": true, "sys_enter_readv": true, "sys_enter_recvfrom": true, "sys_enter_recvmsg": true,
+	"sys_exit_read": true, "sys_exit_readv": true, "sys_exit_recvfrom": true, "sys_exit_recvmsg": true,
 }
 
 func (t EventType) String() string {
