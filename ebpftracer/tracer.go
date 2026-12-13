@@ -245,7 +245,10 @@ func (t *Tracer) ebpf(ch chan<- Event) error {
 	// are not attached, as before (byte counters stay at 0, nothing is parsed).
 	skipL7Syscalls := false
 	if t.disableL7Tracing {
-		if err := t.collection.Maps["l7_config"].Update(uint32(0), uint32(1), ebpf.UpdateAny); err != nil {
+		if m := t.collection.Maps["l7_config"]; m == nil {
+			klog.Warningln("no l7_config map in the eBPF program, TCP byte counters will be 0")
+			skipL7Syscalls = true
+		} else if err := m.Update(uint32(0), uint32(1), ebpf.UpdateAny); err != nil {
 			klog.Warningln("failed to enable bytes-only mode for the L7 programs, TCP byte counters will be 0:", err)
 			skipL7Syscalls = true
 		}
