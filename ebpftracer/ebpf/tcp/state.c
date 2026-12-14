@@ -74,6 +74,12 @@ struct connection {
     __u64 timestamp;
     __u64 bytes_sent;
     __u64 bytes_received;
+    // The L7 protocol confirmed on this connection, indexed by is_tls (the plain socket and the
+    // TLS layer above it carry different bytes). Set when a request of that protocol gets a
+    // matching response; from then on only that protocol is looked for. PROTOCOL_UNKNOWN (0)
+    // until then. Mirrored by ebpftracer.Connection in Go.
+    __u8 protocol[2];
+    __u8 _pad[6];
 };
 
 struct {

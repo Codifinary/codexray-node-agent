@@ -5,7 +5,7 @@ name: CI - Build, Test, Lint
 on:
   pull_request:
     branches:
-      - '*'  # Any branch
+      - '**'  # Any branch, including ones with a slash (feature/...)
 # -------------------------------------
 # Environment Variables (from GitHub Settings → Secrets and variables → Actions → Variables)
 # Required vars: GO_VERSION, BINARY_NAME

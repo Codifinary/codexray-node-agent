@@ -53,3 +53,21 @@ int is_dns_response(char *buf, __u64 buf_size, __s16 *stream_id, __s32 *status) 
     *stream_id = h.id;
     return 1;
 }
+
+// DNS over TCP: every message is preceded by its length (2 bytes). A request is one message; a
+// response may span reads.
+#define DNS_TCP_LENGTH_SIZE 2
+
+static __always_inline
+int dns_tcp_length_fits(char *buf, __u64 buf_size, int response) {
+    __u16 len = 0;
+    if (buf_size < DNS_TCP_LENGTH_SIZE + sizeof(struct dns_header)) {
+        return 0;
+    }
+    bpf_read(buf, len);
+    len = bpf_ntohs(len);
+    if (response) {
+        return len >= sizeof(struct dns_header) && len + DNS_TCP_LENGTH_SIZE >= buf_size;
+    }
+    return len + DNS_TCP_LENGTH_SIZE == buf_size;
+}
