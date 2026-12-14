@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/codifinary/codexray-node-agent/common"
+	"github.com/codifinary/codexray-node-agent/diag"
 	"github.com/codifinary/codexray-node-agent/ebpftracer/l7"
 	"github.com/codifinary/codexray-node-agent/flags"
 	"go.opentelemetry.io/otel/attribute"
@@ -33,7 +34,7 @@ var (
 	commonResourceAttrs []attribute.KeyValue
 	agentVersion        string
 	initialized         bool
-	samplingRate        float64
+	traceSampler        = sampler{rate: 1.0}
 )
 
 func Init(machineId, hostname, version string) {
@@ -43,14 +44,7 @@ func Init(machineId, hostname, version string) {
 		return
 	}
 
-	samplingRate = *flags.TracesSampling
-	if samplingRate < 0.0 || samplingRate > 1.0 {
-		klog.Warningf("invalid traces-sampling value %f, must be between 0.0 and 1.0, using default 1.0", samplingRate)
-		samplingRate = 1.0
-	}
-	if samplingRate < 1.0 {
-		klog.Infof("trace sampling rate set to %f", samplingRate)
-	}
+	traceSampler = newSampler(*flags.TracesSampling, *flags.TracesAdaptiveSampling, *flags.TracesSlowThreshold)
 	klog.Infoln("OpenTelemetry traces collector endpoint:", endpointUrl.String())
 	path := endpointUrl.Path
 	if path == "" {
@@ -72,7 +66,7 @@ func Init(machineId, hostname, version string) {
 		klog.Exitln(err)
 	}
 
-	batcher = sdktrace.WithBatcher(exporter)
+	batcher = sdktrace.WithBatcher(countingSpanExporter{exporter})
 	commonResourceAttrs = []attribute.KeyValue{semconv.HostName(hostname), semconv.HostID(machineId)}
 	agentVersion = version
 	initialized = true
@@ -82,13 +76,54 @@ type Tracer struct {
 	otel trace.Tracer
 }
 
+// sampler holds the L7 span sampling settings. The rate itself is applied by thresholdSampler, on the
+// trace id, so a kept span carries the weight it stands for. With adaptive sampling, error spans and
+// spans slower than slow are always kept, with no weight (each stands for itself), so the traces
+// worth looking at survive a low rate.
+type sampler struct {
+	rate     float64
+	adaptive bool
+	slow     time.Duration
+}
+
+func newSampler(rate float64, adaptive bool, slow time.Duration) sampler {
+	if rate < 0.0 || rate > 1.0 {
+		klog.Warningf("invalid traces-sampling value %f, must be between 0.0 and 1.0, using default 1.0", rate)
+		rate = 1.0
+	}
+	if slow <= 0 {
+		klog.Warningf("invalid traces-slow-threshold %s, must be positive, using 500ms", slow)
+		slow = 500 * time.Millisecond
+	}
+	if adaptive {
+		klog.Infof("adaptive trace sampling: keeping all error spans and spans slower than %s, sampling the rest at %g", slow, rate)
+	} else if rate < 1.0 {
+		klog.Infof("trace sampling rate set to %g", rate)
+	}
+	return sampler{rate: rate, adaptive: adaptive, slow: slow}
+}
+
+// forced returns whether a span is kept whatever the rate, and why ("error" or "slow").
+func (s sampler) forced(duration time.Duration, isError bool) (string, bool) {
+	if !s.adaptive {
+		return "", false
+	}
+	if isError {
+		return "error", true
+	}
+	if duration > s.slow {
+		return "slow", true
+	}
+	return "", false
+}
+
 func GetContainerTracer(containerId string) *Tracer {
 	if !initialized {
 		return &Tracer{otel: nil}
 	}
 	provider := sdktrace.NewTracerProvider(
 		batcher,
-		sdktrace.WithSampler(newThresholdSampler(samplingRate)),
+		sdktrace.WithSampler(newThresholdSampler(traceSampler.rate)),
 		sdktrace.WithResource(resource.NewWithAttributes(
 			semconv.SchemaURL,
 			append(
@@ -120,10 +155,20 @@ func (t *Trace) createSpan(name string, duration time.Duration, error bool, attr
 	}
 	end := time.Now()
 	start := end.Add(-duration)
-	_, span := t.tracer.otel.Start(context.Background(), name, trace.WithTimestamp(start), trace.WithSpanKind(trace.SpanKindClient))
+	ctx := context.Background()
+	reason, forced := traceSampler.forced(duration, error)
+	if forced {
+		ctx = withForcedSampling(ctx)
+	}
+	_, span := t.tracer.otel.Start(ctx, name, trace.WithTimestamp(start), trace.WithSpanKind(trace.SpanKindClient))
 	if !span.IsRecording() {
+		diag.TracesSampled.WithLabelValues("dropped", "sampled_out").Inc()
 		return
 	}
+	if !forced {
+		reason = "rate"
+	}
+	diag.TracesSampled.WithLabelValues("kept", reason).Inc()
 	span.SetAttributes(attrs...)
 	span.SetAttributes(t.commonAttrs...)
 	if error {
@@ -256,4 +301,19 @@ func (t *Trace) ZookeeperRequest(op string, args string, status l7.Status, durat
 		semconv.DBStatementKey.String(statement),
 		attribute.Key("zookeeper.status_code").Int(int(status)),
 	)
+}
+
+// countingSpanExporter makes failed span deliveries visible as
+// node_agent_export_failures_total{signal="traces"} (the SDK only logs them).
+type countingSpanExporter struct {
+	sdktrace.SpanExporter
+}
+
+func (e countingSpanExporter) ExportSpans(ctx context.Context, spans []sdktrace.ReadOnlySpan) error {
+	err := e.SpanExporter.ExportSpans(ctx, spans)
+	if err != nil {
+		diag.ExportFailures.WithLabelValues("traces").Inc()
+		diag.DroppedTotal.WithLabelValues("traces", "export_failed").Add(float64(len(spans)))
+	}
+	return err
 }

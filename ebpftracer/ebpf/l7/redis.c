@@ -22,21 +22,19 @@ int is_redis_query(char *buf, __u64 buf_size) {
     return 0;
 }
 
+// Returns 1 if buf starts with a RESP2 or RESP3 reply type, setting *status. A reply can span
+// reads: it ends with CRLF at the end of a read that drained the socket (see trace_exit_read).
 static __always_inline
-int is_redis_response(char *buf, __u64 buf_size, __s32 *status) {
+int redis_reply_type(char *buf, __s32 *status) {
     char type;
     bpf_read(buf, type);
-    char end[2];
-    TRUNCATE_PAYLOAD_SIZE(buf_size);
-    bpf_read(buf+buf_size-2, end);
-    if (end[0] != '\r' || end[1] != '\n') {
-        return 0;
-    }
-    if (type == '*' || type == ':' || type == '$' || type == '+') {
+    switch (type) {
+    case '+': case ':': case '$': case '*':                         // RESP2
+    case '%': case '~': case '_': case '#': case ',': case '(':     // RESP3: map, set, null, bool, double, big number
+    case '=': case '|':                                             // RESP3: verbatim string, attribute
         *status = STATUS_OK;
         return 1;
-    }
-    if (type == '-') {
+    case '-': case '!':                                             // error, RESP3 blob error
         *status = STATUS_FAILED;
         return 1;
     }

@@ -13,6 +13,9 @@ import (
 type Flags struct {
 	EbpfProfilingDisabled bool
 	EbpfTracesDisabled    bool
+	// EbpfL7Disabled (CODEXRAY_EBPF_L7=disabled) turns off eBPF L7 metrics and traces
+	// for the process's container, for apps that report through OpenTelemetry.
+	EbpfL7Disabled        bool
 	LogMonitoringDisabled bool
 }
 
@@ -43,6 +46,8 @@ func GetFlags(pid uint32) (Flags, error) {
 			flags.LogMonitoringDisabled = strings.Contains(kv[1], "disabled")
 		case "CODEXRAY_EBPF_TRACES":
 			flags.EbpfTracesDisabled = strings.Contains(kv[1], "disabled")
+		case "CODEXRAY_EBPF_L7":
+			flags.EbpfL7Disabled = strings.Contains(kv[1], "disabled")
 		}
 	}
 	return flags, nil

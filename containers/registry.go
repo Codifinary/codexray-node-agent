@@ -16,6 +16,7 @@ import (
 
 	"github.com/codifinary/codexray-node-agent/cgroup"
 	"github.com/codifinary/codexray-node-agent/common"
+	"github.com/codifinary/codexray-node-agent/diag"
 	"github.com/codifinary/codexray-node-agent/ebpftracer"
 	"github.com/codifinary/codexray-node-agent/flags"
 	"github.com/codifinary/codexray-node-agent/gpu"
@@ -64,9 +65,11 @@ type Registry struct {
 	// recentStarts is when each container last registered a process, within recentStartWindow:
 	// a listen whose process exited unseen was most likely handed to a process one of them just
 	// started. It is pruned on every gc tick and when a container is removed.
-	recentStarts map[*Container]time.Time
-	ip2fqdn      map[netaddr.IP]*common.Domain
-	ip2fqdnLock  sync.RWMutex
+	recentStarts       map[*Container]time.Time
+	containerCapLogged bool
+	capped             cappedContainers
+	ip2fqdn            map[netaddr.IP]*common.Domain
+	ip2fqdnLock        sync.RWMutex
 
 	processInfoCh chan<- ProcessInfo
 
@@ -113,8 +116,10 @@ func NewRegistry(reg prometheus.Registerer, processInfoCh chan<- ProcessInfo, gp
 	if err = CrioInit(); err != nil {
 		klog.Warningln(err)
 	}
-	if err = JournaldInit(); err != nil {
-		klog.Warningln(err)
+	if flags.Telemetry.LogPipeline() {
+		if err = JournaldInit(); err != nil {
+			klog.Warningln(err)
+		}
 	}
 
 	r := &Registry{
@@ -130,7 +135,8 @@ func NewRegistry(reg prometheus.Registerer, processInfoCh chan<- ProcessInfo, gp
 
 		processInfoCh: processInfoCh,
 
-		tracer: ebpftracer.NewTracer(hostNetNs, selfNetNs, *flags.DisableL7Tracing, *flags.L7EventsBufferPages),
+		// L7 eBPF programs and TLS uprobes are needed for either L7 metrics or L7 traces.
+		tracer: ebpftracer.NewTracer(hostNetNs, selfNetNs, !flags.Telemetry.L7Probes(), *flags.L7EventsBufferPages),
 
 		trafficStatsUpdateCh: make(chan *TrafficStatsUpdate),
 		nodejsStatsUpdateCh:  make(chan *NodejsStatsUpdate),
@@ -146,6 +152,7 @@ func NewRegistry(reg prometheus.Registerer, processInfoCh chan<- ProcessInfo, gp
 			return nil, err
 		}
 	}
+	diag.SetEventQueue(func() int { return len(r.events) }, func() int { return cap(r.events) })
 	go r.handleEvents(r.events)
 	if err = r.tracer.Run(r.events); err != nil {
 		close(r.events)
@@ -197,6 +204,7 @@ func (r *Registry) handleEvents(ch <-chan ebpftracer.Event) {
 			r.containersByPidIgnored = map[uint32]*time.Time{}
 			r.pruneRecentStarts(now)
 			r.pruneExitedPids(now)
+			r.capped.prune(now.Add(-2 * gcInterval))
 			activeIPs := map[netaddr.IP]struct{}{}
 			for id, c := range r.containersById {
 				for dst := range c.lastConnectionAttempts {
@@ -269,7 +277,7 @@ func (r *Registry) handleEvents(ch <-chan ebpftracer.Event) {
 					if p != nil {
 						r.recentStarts[c] = time.Now()
 					}
-					r.sendProcessInfo(c, p)
+					r.handoffProcess(c, p)
 				}
 			case ebpftracer.EventTypeProcessExit:
 				if c := r.containersByPid[e.Pid]; c != nil {
@@ -292,6 +300,7 @@ func (r *Registry) handleEvents(ch <-chan ebpftracer.Event) {
 
 			case ebpftracer.EventTypeConnectionOpen:
 				if c := r.getOrCreateContainer(e.Pid); c != nil {
+					r.ensureProcess(c, e.Pid)
 					c.onConnectionOpen(e.Pid, e.Fd, e.SrcAddr, e.DstAddr, e.ActualDstAddr, e.Timestamp, false, e.Duration)
 					c.attachTlsUprobes(r.tracer, e.Pid)
 				} else {
@@ -299,6 +308,7 @@ func (r *Registry) handleEvents(ch <-chan ebpftracer.Event) {
 				}
 			case ebpftracer.EventTypeConnectionError:
 				if c := r.getOrCreateContainer(e.Pid); c != nil {
+					r.ensureProcess(c, e.Pid)
 					c.onConnectionOpen(e.Pid, e.Fd, e.SrcAddr, e.DstAddr, e.ActualDstAddr, 0, true, e.Duration)
 				} else {
 					klog.Infoln("TCP connection error from unknown container", e)
@@ -408,12 +418,6 @@ func (r *Registry) revalidatePidMapping(pid uint32) {
 	}
 }
 
-func (r *Registry) sendProcessInfo(c *Container, p *Process) {
-	if r.processInfoCh != nil && p != nil {
-		r.processInfoCh <- ProcessInfo{Pid: p.Pid, ContainerId: c.id, StartedAt: p.StartedAt, Flags: p.Flags}
-	}
-}
-
 // handleListenOpen stores a listen with its container, registering the listening process
 // first if its start event was missed or could not be handled: an unregistered owner's
 // listen is never reported.
@@ -443,10 +447,32 @@ func (r *Registry) handleListenOpen(pid uint32, addr netaddr.IPPort) {
 	}
 	if p := c.ensureProcess(pid); p != nil {
 		agentMetrics.listenAttributions.WithLabelValues(attributionEventRetry).Inc()
-		r.sendProcessInfo(c, p)
+		r.handoffProcess(c, p)
 	}
 	agentMetrics.listenOpenEvents.WithLabelValues(listenStored).Inc()
 	c.onListenOpen(pid, addr, false)
+}
+
+// handoffProcess passes a newly registered process to the profiler.
+func (r *Registry) handoffProcess(c *Container, p *Process) {
+	if r.processInfoCh == nil || p == nil {
+		return
+	}
+	// Never block the event loop on the profiler: a stalled handoff used to
+	// back up every eBPF event (and, through Collect, every scrape).
+	select {
+	case r.processInfoCh <- ProcessInfo{Pid: p.Pid, ContainerId: c.id, StartedAt: p.StartedAt, Flags: p.flags()}:
+	default:
+		diag.DroppedTotal.WithLabelValues("profiling", "process_handoff_queue_full").Inc()
+	}
+}
+
+// ensureProcess registers pid in c if its process-start event has not been processed yet.
+// Process events are read from a separate perf buffer with a longer read deadline than
+// connection events, so the first connections of a just-started process (CLI tools, cron
+// jobs, benchmark phases) used to be dropped as coming from an unknown process.
+func (r *Registry) ensureProcess(c *Container, pid uint32) {
+	r.handoffProcess(c, c.ensureProcess(pid))
 }
 
 func (r *Registry) getOrCreateContainer(pid uint32) *Container {
@@ -515,6 +541,7 @@ func (r *Registry) getOrCreateContainer(pid uint32) *Container {
 		if cg.CreatedAt().After(c.cgroup.CreatedAt()) {
 			c.cgroup = cg
 			c.metadata = md
+			c.publishAge()
 			c.runLogParser("")
 		}
 		c.lock.Unlock()
@@ -522,12 +549,27 @@ func (r *Registry) getOrCreateContainer(pid uint32) *Container {
 		r.containersByCgroupId[cg.Id] = c
 		return c
 	}
+	if max := *flags.MaxMonitoredContainers; max > 0 && len(r.containersById) >= max {
+		// The cap bounds even a valid allowlist. The pid is retried after
+		// IgnoredContainersCacheTTL, so the container is picked up once others go away.
+		if r.capped.add(id, time.Now()) {
+			diag.DroppedTotal.WithLabelValues("containers", "cap").Inc()
+		}
+		if !r.containerCapLogged {
+			r.containerCapLogged = true
+			klog.Warningf("--max-monitored-containers=%d reached: %s and other new containers are not monitored; narrow the allowlist or raise the cap", max, id)
+		}
+		t := time.Now()
+		r.containersByPidIgnored[pid] = &t
+		return nil
+	}
 	c, err := NewContainer(id, cg, md, pid, r)
 	if err != nil {
 		agentMetrics.containerLookupFailures.WithLabelValues(lookupCreate).Inc()
 		klog.Warningf("failed to create container pid=%d cg=%s id=%s: %s", pid, cg.Id, id, err)
 		return nil
 	}
+	r.capped.forget(id)
 	klog.InfoS("detected a new container", "pid", pid, "cg", cg.Id, "id", id, "app", c.appId)
 	if err := prometheus.WrapRegistererWith(prometheus.Labels{"container_id": string(id), "app_id": c.appId}, r.reg).Register(c); err != nil {
 		agentMetrics.containerLookupFailures.WithLabelValues(lookupRegister).Inc()

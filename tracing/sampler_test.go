@@ -80,3 +80,53 @@ func TestRequestSpansCarryTheirThreshold(t *testing.T) {
 		assert.Equal(t, "th:c", span.SpanContext().TraceState().Get("ot"))
 	}
 }
+
+func TestSamplerForcesOnlyWhenAdaptive(t *testing.T) {
+	s := sampler{rate: 0.1, slow: 500 * time.Millisecond}
+	_, forced := s.forced(10*time.Millisecond, true)
+	assert.False(t, forced, "without adaptive sampling, errors get no special treatment")
+	_, forced = s.forced(5*time.Second, false)
+	assert.False(t, forced, "nor do slow spans")
+
+	s.adaptive = true
+	reason, forced := s.forced(10*time.Millisecond, true)
+	assert.True(t, forced)
+	assert.Equal(t, "error", reason, "every error span is kept")
+	reason, forced = s.forced(501*time.Millisecond, false)
+	assert.True(t, forced)
+	assert.Equal(t, "slow", reason, "every span slower than the threshold is kept")
+	_, forced = s.forced(500*time.Millisecond, false)
+	assert.False(t, forced, "exactly the threshold is not 'more than' it")
+	_, forced = s.forced(10*time.Millisecond, false)
+	assert.False(t, forced, "fast successful spans fall back to the rate")
+}
+
+func TestNewSamplerValidation(t *testing.T) {
+	s := newSampler(1.5, true, 0)
+	assert.Equal(t, 1.0, s.rate)
+	assert.Equal(t, 500*time.Millisecond, s.slow)
+	assert.True(t, s.adaptive)
+}
+
+// Adaptive sampling at rate 0: fast successful spans are all dropped, error and slow spans are all
+// kept, and a kept one carries no threshold since it stands only for itself.
+func TestForcedSpansKeptWithoutThreshold(t *testing.T) {
+	previous := traceSampler
+	t.Cleanup(func() { traceSampler = previous })
+	traceSampler = sampler{rate: 0, adaptive: true, slow: 500 * time.Millisecond}
+
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder), sdktrace.WithSampler(newThresholdSampler(traceSampler.rate)))
+	request := (&Tracer{otel: provider.Tracer("test")}).NewTrace(common.HostPortWithEmptyIP("web", 80))
+	for i := 0; i < 50; i++ {
+		request.HttpRequest("GET", "/fast", 200, time.Millisecond)
+	}
+	request.HttpRequest("GET", "/error", 500, time.Millisecond)
+	request.HttpRequest("GET", "/slow", 200, time.Second)
+
+	spans := recorder.Ended()
+	require.Len(t, spans, 2)
+	for _, span := range spans {
+		assert.Equal(t, "", span.SpanContext().TraceState().Get("ot"))
+	}
+}

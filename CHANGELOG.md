@@ -4,6 +4,255 @@ All notable changes to the Codexray Node Agent are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.3] — 2026-12-13
+
+### Fixed
+- **TCP byte counters stuck at 0 when L7 metrics and traces are off.** Connection bytes
+  (`container_net_tcp_bytes_sent_total`, `container_net_tcp_bytes_received_total`) are counted
+  only by the read/write syscall eBPF programs, and 1.7.0 stopped attaching those when
+  `EBPF_L7_METRICS_ENABLED` and `EBPF_L7_TRACES_ENABLED` are both false (or
+  `--disable-l7-tracing` is set). Every byte series then reported 0 while connects, retransmits
+  and latency kept working, so traffic volume vanished from the service map and dependencies.
+  - With L7 off the programs now stay attached in a bytes-only mode (`l7_config` map, set by the
+    tracer before any program is attached): they add the connection's bytes and return. No L7
+    request is kept and no event is sent to userspace; TLS uprobes stay off. With L7 on nothing
+    changes. If the mode cannot be set, the programs are left unattached, as in 1.7.0–1.7.2.
+  - Outbound connections open before the agent started are counted too, as with L7 on.
+  - No new series: the byte series were exported before, at 0.
+  - DR, 4 nodes, L7 off: 1.7.2 reports 0 bytes; this build reports ~144 MB/min sent and
+    ~110 MB/min received on the same ~104 series as 1.7.2 with L7 on, and no L7 series.
+  - Cost: the programs run inside every read/write syscall on the node, so the cost is charged
+    to the workloads, not the agent. Measured with BPF run-time stats on a DR node: bytes-only
+    `sys_exit_read` 235 ns and `sys_enter_write` 463 ns per call (full L7: 545 ns and 987 ns);
+    all eBPF programs together 3.3 ms of CPU per second (1.7.2 with L7 on: 4.2 ms). Compared with
+    1.7.2 with L7 off, a node pays roughly 0.25–0.5 µs per read/write syscall on any file
+    descriptor (one map lookup when it is not a tracked connection).
+  - Embedded programs are checked in CI against the 4,096-instruction limit of kernels before
+    5.2 (`TestEmbeddedProgramsFitOldKernels`; read-exit programs are now 4,089;
+    `sys_enter_sendmmsg` was already 5,915 and may not grow), and the bytes-only program list
+    against the program (`TestL7SyscallProgramsListed`).
+
+### Known
+- `readv`/`recvmsg` reads count the size of the buffers passed, not the bytes read, and writes
+  count the bytes requested; only the first 32 iovecs are counted. This is the same as with L7 on
+  and older releases.
+
+## [1.7.2] — 2026-12-10
+
+### Fixed
+- **Kafka traffic reported as ZooKeeper and HTTP/2, and Kafka requests lost.** Every write ran
+  the whole protocol-check chain, in an order where HTTP/2 and ZooKeeper came before Kafka.
+  Kafka clients number requests from 0 on each connection, and those with a correlation id up to
+  19 also fit the ZooKeeper request check: they were lost, or reported as ZooKeeper when the reply
+  happened to parse as one (NA prod: 0.25 ZooKeeper requests/s to a Kafka broker, about the rate
+  of new connections). Some Kafka writes fit the loose HTTP/2 frame check (about 2% of arbitrary
+  bytes), which also put HTTP series on ClickHouse's native port. A new eBPF test
+  (`TestL7ProtocolDetection`, `L7_EBPF_TEST=1`, root) sends 30 Kafka and 10 ZooKeeper requests
+  and one HTTP/2-shaped write: 1.7.1 reports 9 Kafka and 1 HTTP/2 on the Kafka connection; this
+  build reports 30 Kafka, 10 ZooKeeper and nothing else.
+  - The Kafka check also requires the request header's client_id (a nullable STRING: -1, or 1-255
+    bytes starting with a printable character), accepts correlation id 0, and runs before the
+    HTTP/2 and ZooKeeper checks (ClickHouse moves with it). A ZooKeeper request has 0 where
+    client_id's length would be. Kafka clients that send an empty client_id are not detected.
+  - A connection's protocol is pinned once one of its requests gets a matching response
+    (`struct connection` gains `protocol[2]`, plain and TLS, mirrored by `ebpftracer.Connection`).
+    After that only that protocol is looked for on writes and reads; HTTP/1 may still upgrade to
+    HTTP/2. Connections whose protocol never gets a matched response (HTTP/2, RabbitMQ, NATS
+    publishes) are checked as before.
+- **Replies that span reads, and other per-protocol gaps.** A reply used to be judged by the
+  first bytes of one read. Requests now stay open until the end of their reply, found in the last
+  bytes of a read that drained the socket (it returned less than asked for). New eBPF test
+  `TestL7Protocols` (`L7_EBPF_TEST=1`, root) runs 23 exchanges through the tracer: 1.7.1 fails 18.
+  - **Postgres:** a statement ends at ReadyForQuery. INSERT/UPDATE/DELETE sent by pgx (Bind,
+    Describe, Execute, Sync; reply BindComplete, NoData, ...) were never reported, and latency
+    stopped at the first message. Failed if a read starts with ErrorResponse (after any
+    Parse/Bind/CloseComplete or NoData) or ReadyForQuery reports a failed transaction; an error
+    after rows in the same read is not seen.
+  - **Redis:** a reply ends with CRLF at the end of a drained read (large replies were dropped;
+    the end check read byte 1021 of longer reads). RESP3 types are recognised; `!` is a failure.
+    A pipeline in one write still counts as one request.
+  - **Memcached:** `END` (miss) is a reply; a `VALUE` reply ends with `END\r\n`.
+  - **MySQL:** a result set ends with its EOF (or CLIENT_DEPRECATE_EOF OK) packet, not its first
+    packet.
+  - **MongoDB:** `ok: 0` as the first field of the reply marks it failed (status was unknown);
+    write errors and compressed replies are not read.
+  - **Cassandra:** protocol v3, and v5 frames (uncompressed) are recognised; v4 only before.
+  - **Kafka:** each in-flight request is kept under its correlation id, and up to 5 responses in
+    one read are matched (one per connection before). Status stays unknown.
+  - **HTTP/1:** the method must be followed by a space.
+  - **DNS over TCP:** the 2-byte length prefix is handled.
+  - Postgres, MySQL, Redis and Memcached join ClickHouse in replacing a pending request with the
+    next one on the connection (BPF_ANY), so a reply whose end was missed cannot block the
+    connection's later requests.
+  - The read programs grow from about 2,900 to 4,026 instructions; loops are written out so that
+    nothing depends on the compiler unrolling them.
+
+## [1.7.1] — 2026-12-10
+
+ClickHouse L7 metrics and spans match the server (PR #67). Checked on DR against
+`system.query_log` for 20 minutes: 12,447 queries counted vs 12,434 run, 5.8% under 5 ms vs 6.4%,
+nothing over 5 s on either side. Agent memory 296–321 MiB, unchanged from 1.7.0, over a 33-minute
+soak; the 24 h soak in [docs/SOAK-TEST.md](docs/SOAK-TEST.md) was not run before this release.
+
+### Fixed
+- **ClickHouse L7 metrics and spans paired queries with the wrong replies.** Measured against
+  ClickHouse's own `system.query_log` for one hour of a ch-go client, 1.7.0 counted 22% fewer
+  queries than ran, reported 29% under 5 ms (the server saw 3.5%), a 1-2% tail over 5-10 s the
+  server never saw, and ~100 failed queries an hour when the server logged none. Three causes in
+  the eBPF matching, all from the upstream code:
+  - a reply ended at its first Data packet, which for an INSERT is the empty header block the
+    server sends before any data, so inserts were timed to the header;
+  - the reply was recognised by the first byte of each read, and buffered clients read from the
+    middle of packets, so a read starting with byte 2 was counted as an exception;
+  - a query still open on a connection (its end not recognised) blocked the next query
+    (`BPF_NOEXIST`): the next query was not counted, and the old one was closed by a later reply,
+    reporting the connection's idle time as latency.
+
+  A ClickHouse query now ends at EndOfStream (the last byte of a read that drained the socket)
+  or at an Exception checked down to its `DB::` name, and a new Query packet replaces an open one
+  on the same connection. Reads now record the size asked for (`read`, `recvfrom`).
+
+## [1.7.0] — 2026-12-08
+
+OOM stabilization, node-only mode, per-agent caps, a per-app eBPF L7 switch for apps that report
+through OpenTelemetry, a log level filter, and node filesystem metrics (PRs #52 and #66). The root
+cause analysis of the OOM kills is in [docs/RCA-NODE-AGENT-OOM.md](docs/RCA-NODE-AGENT-OOM.md);
+they are **not** declared fixed until the soak/canary criteria in
+[docs/SOAK-TEST.md](docs/SOAK-TEST.md) pass. On the DR cluster (4 nodes) this build ran 8 h with
+no restarts at about 310 MiB per agent.
+
+### Upgrade first
+- **Set `CONTAINER_ALLOWLIST` to named workloads before upgrading, or the agent monitors no
+  containers.** Without an allowlist, or with only catch-all patterns such as `.*`, `^/k8s/.*`,
+  `^/k8s(-cronjob)?/` or `^/system\.slice/.*`, 1.7.0 runs in node-only mode: node metrics only,
+  no container metrics, logs, traces or profiles. 1.5.0 and 1.6.x monitored every container
+  without an allowlist. Example: `^/k8s/(prod|payments)/`. Check for `NODE-ONLY MODE` in the
+  agent log or `node_agent_feature_enabled{feature="containers"} == 0` after the rollout.
+- **`SCRAPE_INTERVAL` defaults to `20s`** (was `15s`). Set `SCRAPE_INTERVAL=15s` to keep the
+  old rate.
+- **At most 250 containers and 20,000 series per scrape** by default (`MAX_MONITORED_CONTAINERS`,
+  `MAX_SERIES_PER_SCRAPE`); raise them on larger nodes.
+- **pprof is no longer reachable on `--listen`.** Use `kubectl port-forward <pod> 10302` (the pod
+  uses hostNetwork, so the listener is on the node's loopback) or set `PPROF_LISTEN` together
+  with `PPROF_AUTH_TOKEN`.
+- With systemd and L7, traces and logs on, give the agent at least `1G` (`--memory-max`): under
+  400M it is OOM-killed at startup.
+
+### Changed
+- **Node-only mode replaces exiting over the container allowlist.** Without
+  `CONTAINER_ALLOWLIST`, with an invalid pattern, or with a catch-all pattern (`.*`, `^/k8s/`,
+  `^/k8s(-cronjob)?/`, `^/system\.slice/.*`, ...), the agent keeps running and sends node metrics
+  only: no container metrics, logs, traces or profiles, and the eBPF tracer is not loaded. A
+  pattern is a catch-all when it matches a made-up container ID no real workload has. The reason
+  is logged as `NODE-ONLY MODE` and `node_agent_feature_enabled{feature="containers"}` is `0`.
+  The shipped manifests use a placeholder allowlist to fill in, and `install.sh` warns instead of
+  refusing.
+- **Container allowlist in the manifests and installer.** The manifests use a placeholder
+  allowlist to fill in and `install.sh` warns when none is set. See docs/DEPLOYMENT.md, step 5.
+- **`SCRAPE_INTERVAL` now defaults to `20s`** (was `15s`): the agent gathers and sends its metrics
+  every 20 s. Set `SCRAPE_INTERVAL=15s` to keep the old rate.
+- **`MIN_CONTAINER_AGE`** behavior is now explicit: it gates metrics only (unchanged);
+  `MIN_CONTAINER_AGE_APPLIES_TO=all` also drops logs and traces of young containers.
+
+### Added
+- **Caps per agent**: `MAX_MONITORED_CONTAINERS` (default `250`) and `MAX_SERIES_PER_SCRAPE`
+  (default `20000`; the newest containers are dropped whole, so a burst of new pods can't push
+  out the apps already monitored; node series are always kept). Counted in
+  `node_agent_dropped_total{component="containers",reason="cap"}` (once per container turned away)
+  and `{component="metrics",reason="series_cap"}` (per series dropped).
+- **Per-app eBPF L7 switch** for apps that report through OpenTelemetry:
+  `CODEXRAY_EBPF_L7=disabled` in the app's environment, or `L7_DISABLED_CONTAINERS` (regexes on
+  container IDs) in the agent's. The container's outgoing L7 metrics and eBPF traces stop; TCP and
+  DNS metrics and the calls its callers record stay. New gauge `container_ebpf_l7_disabled`.
+- **Log level filter for exported logs** (`CONTAINER_LOG_MIN_LEVEL`, default `all`): with log
+  collection on, export only lines at or above `debug`, `info`, `warning`, `error` or `critical`.
+  `warning` exports warning, error and critical lines. Lines whose level cannot be detected are
+  dropped unless `CONTAINER_LOG_KEEP_UNKNOWN_LEVEL=true`. Dropped lines are counted in
+  `node_agent_dropped_total{component="logs",reason="below_min_level"|"unknown_level"}`. The level
+  comes from the message text (`ERROR`, `level=warn`, glog `E1115`, etc.); for journald, the
+  syslog priority is used when the text has none. Multiline messages (stack traces) keep the level
+  of their first line. `container_log_messages_total` is not affected.
+- **Adaptive trace sampling** (`TRACES_ADAPTIVE_SAMPLING_ENABLED`, default `false`): keeps every
+  error span and every span longer than `TRACES_SLOW_THRESHOLD` (default `500ms`) and samples the
+  rest at `TRACES_SAMPLING`. Decisions are counted in
+  `node_agent_traces_sampling_decisions_total{decision,reason}`.
+- **Telemetry settings:** `NODE_METRICS_ENABLED`, `CONTAINER_RESOURCE_METRICS_ENABLED`,
+  `EBPF_L7_METRICS_ENABLED`, `EBPF_L7_TRACES_ENABLED`, `CONTAINER_LOG_COLLECTION_ENABLED`,
+  `CONTAINER_LOG_PARSING_ENABLED`, `PROFILING_ENABLED`. Legacy `DISABLE_L7_TRACING` and
+  `DISABLE_LOG_PARSING` keep their meaning (L7 metrics and traces off; log collection and parsing
+  off) unless a new setting is set explicitly. Every category stays on by default, as before. See [docs/FEATURE-FLAGS.md](docs/FEATURE-FLAGS.md).
+- **Self-observability:** Go runtime/process/cgroup-memory collectors and `node_agent_*`
+  health metrics (active containers/processes/uprobes/log parsers, queue depth, perf lost
+  samples, drops, export failures, profiling, spool size, feature state).
+- **Diagnostics:** optional memory watchdog (`MEMORY_WATCHDOG_THRESHOLD[_RATIO]`), optional Go
+  soft memory limit (`GO_MEMORY_LIMIT_RATIO`), and pprof on a separate listener with optional
+  bearer token.
+- **Node metrics:** `node_filesystem_*` (capacity, available, free, inodes, read-only; bind
+  mounts de-duplicated; configurable exclusions; `NODE_FS_MAX_MOUNTS`), labelled
+  `mountpoint`, `device`, `fstype` like node-exporter, and `node_load1` / `node_load5` /
+  `node_load15`. On hosts that also run Codexray's node-exporter, run only one of the two for node
+  metrics: the backend currently shows load twice for such a node.
+- Soak-test workloads and scripts (`scripts/soak/`), deployment/canary/rollback guide.
+- `L7_ACTUAL_DESTINATION` (`keep`), `L7_LATENCY_BUCKETS`, `DNS_MAX_DOMAINS_PER_CONTAINER` (500).
+- Boolean flags accept `--flag=false` / `--flag=true`.
+- Startup warnings for an `EPHEMERAL_PORT_RANGE` that covers service ports and an error for a
+  `CGROUPFS_ROOT` that is not a cgroup filesystem.
+- **systemd installer (`install.sh`)**:
+  - `--binary PATH` installs a local binary.
+  - `--memory-max` sets the service's `MemoryMax`, default `2G`, with `MemorySwapMax=0`.
+  - The unit sets these defaults: `GO_MEMORY_LIMIT_RATIO=0.7` and `MEMORY_WATCHDOG_THRESHOLD_RATIO=0.8`, so the OOM safeguards work outside Kubernetes; `LISTEN=0.0.0.0:10300` (was `:80`); `PPROF_LISTEN=127.0.0.1:10302`; `WAL_DIR=/var/lib/codexray-node-agent` (was `/tmp`).
+  - All current settings are passed through, including the switches, trace sampling, memory, StatsD and pprof settings.
+  - Re-running the installer keeps the existing env file and only replaces the settings passed again. It used to delete the file, which dropped the API key and endpoint on upgrade.
+  - Under a 400M cap with L7, traces and logs on, the agent is OOM-killed at startup: it peaks at about 513 MiB, about 232 MiB of that kernel memory, mostly eBPF maps. Use at least 1G when L7 is on.
+
+### Removed
+- The agent's own Go runtime, process and promhttp metrics (`go_*`, `process_*`, `promhttp_*`,
+  about 50 series per agent) are no longer sent to the collector. They stay on the local
+  `/metrics` endpoint; `node_agent_*` reports the agent's memory and CPU.
+
+### Fixed
+- **`CODEXRAY_*` switches on containers started after the agent.** The agent registers a
+  container's first process at fork and read its switches then, before exec gave it the
+  container's environment, so `CODEXRAY_EBPF_L7`, `CODEXRAY_EBPF_TRACES`,
+  `CODEXRAY_EBPF_PROFILING` and `CODEXRAY_LOG_MONITORING` only worked for containers already
+  running when the agent started. The environment is now re-read (at most once a second) until
+  the process is 5s old; profiling re-reads it when it first profiles the process, and log
+  parsers started before a `CODEXRAY_LOG_MONITORING=disabled` process was known are stopped.
+- **Missing L7 requests and spans on short-lived connections.** Clients that open a new connection per request (Python urllib/requests without a session, curl, many scripts) lost most successful requests: about 5% of 2xx responses were recorded, against 95% of errors. Connection events and L7 events are read from different perf buffers. An L7 event could therefore be processed after the next connection had reused the same pid/fd, which failed the timestamp check, or before its own connection's open event.
+  - Replaced connections are now indexed by pid/fd/timestamp.
+  - Events that arrive early are held for up to 5 s (at most 1000 per container) and replayed when the connection opens.
+  - Measured on a host with HTTP/1.0 traffic, one connection per request: 2xx capture went from about 5% to about 95% over a 3-minute window, and the remaining gap is within the load generator's 10 s count granularity. Slow-span capture now equals error capture, and 0 events were left unmatched.
+  - New metric: `node_agent_l7_events_connection_match_total{result="current|matched_replaced|matched_deferred|unmatched"}`.
+- **Profiler perf maps:** JIT perf maps (JVM/Node.js) were rewritten and fully re-parsed every
+  minute for every profiled process. Unchanged maps are now reused, maps above
+  `PROFILING_MAX_PERFMAP_SIZE` (64MB) are skipped, and `PROFILING_JVM_PERFMAP_DUMP_INTERVAL`
+  is configurable.
+- **Profiler symbolization:** MiniDebugInfo decompression is pre-sized and capped
+  (`PROFILING_MAX_MINIDEBUGINFO_SIZE`); the per-file symbol-name cache is bounded; symbol cache
+  size and keep-rounds are configurable.
+- **Profiling target map:** no longer grows with process churn (reconciled every round). The
+  JVM perf-map dump no longer runs under a lock, and the process handoff no longer blocks the
+  eBPF event loop.
+- **Go TLS uprobes:** attach no longer parses the whole ELF symbol table per process (measured:
+  89MB/16ms per process for a 130MB binary). Results are cached per binary.
+- **Uprobe races:** uprobe links attached concurrently with process exit are no longer leaked.
+  PID reuse no longer orphans a process's uprobes.
+- **logparser** (local fork): fixed a shutdown panic and goroutine leak, and capped the pattern
+  table per source (`LOG_PATTERNS_MAX`, 512).
+- **Shutdown hangs:** `TailReader.Stop` and the journald follower can no longer hang on a
+  stopped consumer.
+- **GPU usage:** aggregated across all processes of a container (previously only the last
+  process counted).
+- **Security:** pprof moved off the metrics listener to `127.0.0.1:10302` and no longer serves
+  `/debug/pprof/cmdline`, which exposed `--api-key` arguments.
+
+### Upgrade notes
+- pprof is no longer reachable on `--listen`. Use `kubectl port-forward <pod> 10302` (the pod
+  uses hostNetwork, so the listener is on the node's loopback) or set `PPROF_LISTEN` together
+  with `PPROF_AUTH_TOKEN`.
+- About 93 additional self-observability series per agent (histogram buckets included), plus 6 per filesystem and 3 for
+  load average.
+
 ## [1.6.1] — 2026-11-30
 
 A stray closing or opening template brace is now stripped from StatsD tags (DASH-017).

@@ -1,6 +1,7 @@
 package tracing
 
 import (
+	"context"
 	"encoding/binary"
 	"fmt"
 	"strings"
@@ -35,8 +36,19 @@ func newThresholdSampler(rate float64) thresholdSampler {
 	return thresholdSampler{threshold: threshold, ot: "th:" + digits}
 }
 
+// forcedSamplingKey marks a span's start context: adaptive sampling keeps the span whatever the rate.
+type forcedSamplingKey struct{}
+
+func withForcedSampling(ctx context.Context) context.Context {
+	return context.WithValue(ctx, forcedSamplingKey{}, true)
+}
+
 func (s thresholdSampler) ShouldSample(p sdktrace.SamplingParameters) sdktrace.SamplingResult {
 	state := trace.SpanContextFromContext(p.ParentContext).TraceState()
+	if p.ParentContext != nil && p.ParentContext.Value(forcedSamplingKey{}) != nil {
+		// Kept whatever the rate, so it stands only for itself: no threshold.
+		return sdktrace.SamplingResult{Decision: sdktrace.RecordAndSample, Tracestate: state}
+	}
 	if binary.BigEndian.Uint64(p.TraceID[8:])&(1<<randomnessBits-1) < s.threshold {
 		return sdktrace.SamplingResult{Decision: sdktrace.Drop, Tracestate: state}
 	}
