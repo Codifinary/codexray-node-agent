@@ -750,6 +750,9 @@ func buildWriteRequest(mfs []*dto.MetricFamily, timestamp int64, extraLabels map
 	return wr
 }
 
+// startTimeLabel carries a counter's created time to the collector, which keeps it out of the series' labels.
+const startTimeLabel = "__codexray_start_unix_milli__"
+
 func addTimeseries(wr *prompb.WriteRequest, m *dto.Metric, labels map[string]string, timestamp int64) {
 	switch {
 	case m.Gauge != nil:
@@ -761,6 +764,9 @@ func addTimeseries(wr *prompb.WriteRequest, m *dto.Metric, labels map[string]str
 			Labels: makeLabels(labels, "", ""),
 		})
 	case m.Counter != nil:
+		if created := m.GetCounter().GetCreatedTimestamp(); created != nil {
+			labels[startTimeLabel] = strconv.FormatInt(created.AsTime().UnixMilli(), 10)
+		}
 		wr.Timeseries = append(wr.Timeseries, prompb.TimeSeries{
 			Samples: []prompb.Sample{{
 				Timestamp: timestamp,

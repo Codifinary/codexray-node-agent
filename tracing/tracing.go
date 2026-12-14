@@ -8,7 +8,6 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
-	"math/rand"
 	"time"
 
 	"github.com/codifinary/codexray-node-agent/common"
@@ -35,7 +34,7 @@ var (
 	commonResourceAttrs []attribute.KeyValue
 	agentVersion        string
 	initialized         bool
-	traceSampler        = sampler{rate: 1.0, rnd: rand.Float64}
+	traceSampler        = sampler{rate: 1.0}
 )
 
 func Init(machineId, hostname, version string) {
@@ -77,14 +76,14 @@ type Tracer struct {
 	otel trace.Tracer
 }
 
-// sampler decides which L7 spans are exported. Without adaptive sampling every span is kept with
-// probability rate. With it, error spans and spans slower than slow are always kept, and only the
-// rest are sampled at rate, so the traces worth looking at survive a low rate.
+// sampler holds the L7 span sampling settings. The rate itself is applied by thresholdSampler, on the
+// trace id, so a kept span carries the weight it stands for. With adaptive sampling, error spans and
+// spans slower than slow are always kept, with no weight (each stands for itself), so the traces
+// worth looking at survive a low rate.
 type sampler struct {
 	rate     float64
 	adaptive bool
 	slow     time.Duration
-	rnd      func() float64
 }
 
 func newSampler(rate float64, adaptive bool, slow time.Duration) sampler {
@@ -101,23 +100,21 @@ func newSampler(rate float64, adaptive bool, slow time.Duration) sampler {
 	} else if rate < 1.0 {
 		klog.Infof("trace sampling rate set to %g", rate)
 	}
-	return sampler{rate: rate, adaptive: adaptive, slow: slow, rnd: rand.Float64}
+	return sampler{rate: rate, adaptive: adaptive, slow: slow}
 }
 
-// decide returns whether to keep a span and why ("error", "slow", "rate" or "sampled_out").
-func (s sampler) decide(duration time.Duration, isError bool) (bool, string) {
-	if s.adaptive {
-		if isError {
-			return true, "error"
-		}
-		if duration > s.slow {
-			return true, "slow"
-		}
+// forced returns whether a span is kept whatever the rate, and why ("error" or "slow").
+func (s sampler) forced(duration time.Duration, isError bool) (string, bool) {
+	if !s.adaptive {
+		return "", false
 	}
-	if s.rate >= 1.0 || (s.rate > 0.0 && s.rnd() < s.rate) {
-		return true, "rate"
+	if isError {
+		return "error", true
 	}
-	return false, "sampled_out"
+	if duration > s.slow {
+		return "slow", true
+	}
+	return "", false
 }
 
 func GetContainerTracer(containerId string) *Tracer {
@@ -126,6 +123,7 @@ func GetContainerTracer(containerId string) *Tracer {
 	}
 	provider := sdktrace.NewTracerProvider(
 		batcher,
+		sdktrace.WithSampler(newThresholdSampler(traceSampler.rate)),
 		sdktrace.WithResource(resource.NewWithAttributes(
 			semconv.SchemaURL,
 			append(
@@ -156,16 +154,21 @@ func (t *Trace) createSpan(name string, duration time.Duration, error bool, attr
 		return
 	}
 	end := time.Now()
-
-	keep, reason := traceSampler.decide(duration, error)
-	if !keep {
-		diag.TracesSampled.WithLabelValues("dropped", reason).Inc()
+	start := end.Add(-duration)
+	ctx := context.Background()
+	reason, forced := traceSampler.forced(duration, error)
+	if forced {
+		ctx = withForcedSampling(ctx)
+	}
+	_, span := t.tracer.otel.Start(ctx, name, trace.WithTimestamp(start), trace.WithSpanKind(trace.SpanKindClient))
+	if !span.IsRecording() {
+		diag.TracesSampled.WithLabelValues("dropped", "sampled_out").Inc()
 		return
 	}
+	if !forced {
+		reason = "rate"
+	}
 	diag.TracesSampled.WithLabelValues("kept", reason).Inc()
-
-	start := end.Add(-duration)
-	_, span := t.tracer.otel.Start(nil, name, trace.WithTimestamp(start), trace.WithSpanKind(trace.SpanKindClient))
 	span.SetAttributes(attrs...)
 	span.SetAttributes(t.commonAttrs...)
 	if error {
