@@ -10,7 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **`--public-destination-mode` / `PUBLIC_DESTINATION_MODE` (`ip` | `fqdn` | `aggregate`).**
   Bounds the cardinality of connections to public IPs that rotate (AWS S3/SQS endpoints).
   Default `ip` is unchanged. In `fqdn` and `aggregate` the `destination` label of
-  `container_net_tcp_*`, `container_net_connections_failed_total` and the L7 request/latency
+  `container_net_tcp_*`, `container_net_tcp_failed_connects_total` and the L7 request/latency
   series of a public IP outside the explicit `--track-public-network` prefixes becomes
   `<fqdn>:<port>` (fqdn mode, name known) or `0.0.0.0:<port>`, and `actual_destination` is
   empty. Counters and `container_net_tcp_active_connections` are summed across the merged IPs.
