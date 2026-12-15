@@ -31,22 +31,59 @@ var (
 // SetPublicDestinationExempt records the explicit --track-public-network prefixes. Catch-all
 // prefixes (/0) are ignored: they mean "track everything", not "keep every IP".
 func SetPublicDestinationExempt(prefixes []netaddr.IPPrefix) {
-	publicDestinationExempt = publicDestinationExempt[:0]
+	var exempt []netaddr.IPPrefix
 	for _, p := range prefixes {
 		if p.Bits() > 0 {
-			publicDestinationExempt = append(publicDestinationExempt, p)
+			exempt = append(exempt, p)
 		}
 	}
+	publicDestinationExempt = exempt
 }
 
-// IsPublicDestinationAggregated reports whether, in the current mode, per-destination
-// series for ip are replaced by an FQDN or an aggregate (so ip has no series of its own).
-func IsPublicDestinationAggregated(ip netaddr.IP) bool {
-	return PublicDestinationMode != PublicDestinationIP && isPublicNonExempt(ip, publicDestinationExempt)
+// IsMerged reports whether ForMetrics replaces the destination of dk by an FQDN or an
+// aggregate token, so that the real IP has no series of its own.
+func (dk DestinationKey) IsMerged() bool {
+	return dk.mapPublic(PublicDestinationMode, publicDestinationExempt).destination != dk.destination
 }
+
+// FQDNHint returns the FQDN the container resolved for the destination (mode fqdn only).
+func (dk DestinationKey) FQDNHint() string { return dk.fqdn }
+
+// WithoutFQDNHint returns dk without the FQDN hint, so that mode fqdn falls back to the
+// aggregate token.
+func (dk DestinationKey) WithoutFQDNHint() DestinationKey {
+	dk.fqdn = ""
+	return dk
+}
+
+// IsValidHostname reports whether s can be used as a metric label hostname: 1..253 chars
+// of [A-Za-z0-9._-]. Anything else (non UTF-8 bytes, ':' that would break "host:port")
+// is rejected.
+func IsValidHostname(s string) bool {
+	if s == "" || len(s) > 253 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9', c == '.', c == '_', c == '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+var (
+	benchmarkNet = netaddr.MustParseIPPrefix("198.18.0.0/15") // RFC 2544 benchmarking, used as internal address space by some clouds
+	thisNet      = netaddr.MustParseIPPrefix("0.0.0.0/8")     // "this network", also the aggregate token
+)
 
 func isPublicNonExempt(ip netaddr.IP, exempt []netaddr.IPPrefix) bool {
-	if ip.IsZero() || !IsIpExternal(ip) {
+	if ip.IsZero() || ip.IsUnspecified() || !IsIpExternal(ip) {
+		return false
+	}
+	if ip.Is4() && (benchmarkNet.Contains(ip) || thisNet.Contains(ip)) {
 		return false
 	}
 	for _, p := range exempt {

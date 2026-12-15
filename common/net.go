@@ -41,7 +41,7 @@ func init() {
 		explicit = append(explicit, p)
 	}
 	SetPublicDestinationExempt(explicit)
-	if v := flags.PublicDestinationMode; v != nil {
+	if v := flags.PublicDestinationMode; v != nil && *v != "" {
 		PublicDestinationMode = *v
 		if *v != PublicDestinationIP {
 			klog.Infoln("public-destination-mode:", *v, "(public destinations outside explicit --track-public-network prefixes:", explicit, "are merged)")

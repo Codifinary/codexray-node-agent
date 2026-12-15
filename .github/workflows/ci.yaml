@@ -61,6 +61,10 @@ jobs:
       - name: Build
         run: go build -o ${{ env.BINARY_NAME }} .
 
+      # Unit tests (containers needs Linux and the systemd headers installed above)
+      - name: Test
+        run: go test ./common ./containers ./flags
+
       # Archive the built binary as an artifact
       - name: Archive production artifacts
         uses: actions/upload-artifact@v4

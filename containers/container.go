@@ -174,9 +174,13 @@ type Container struct {
 
 	connectionStats          map[common.DestinationKey]*ConnectionStats
 	failedConnectionAttempts map[common.HostPort]int64
-	lastConnectionAttempts   map[common.HostPort]time.Time
-	activeConnections        map[ConnectionKey]*ActiveConnection
-	connectionsByPidFd       map[PidFd]*ActiveConnection
+	// lastConnectionAttempts is keyed by the raw destination (the IP->FQDN map GC uses it);
+	// lastMetricAttempts by the label destination (key.ForMetrics().Destination()), which
+	// differs when public destinations are merged. Both are identical in mode ip.
+	lastConnectionAttempts map[common.HostPort]time.Time
+	lastMetricAttempts     map[common.HostPort]time.Time
+	activeConnections      map[ConnectionKey]*ActiveConnection
+	connectionsByPidFd     map[PidFd]*ActiveConnection
 	// replacedConnections holds connections whose pid/fd has been taken over by a newer
 	// connection. L7 events are read from a separate perf buffer than connection events
 	// and can arrive after the next connection on the same fd has been opened; without
@@ -198,7 +202,10 @@ type Container struct {
 	l7DisabledByConfig bool
 	dnsStats           *L7Metrics
 	// dnsDomains holds the domain label values seen by this container, for DNS_MAX_DOMAINS_PER_CONTAINER.
-	dnsDomains        map[string]struct{}
+	dnsDomains map[string]struct{}
+	// dnsHosts holds the lowercase hostnames of dnsDomains that are valid labels, the only
+	// ones --public-destination-mode=fqdn may use for this container.
+	dnsHosts          map[string]struct{}
 	dnsOverflowLogged bool
 
 	gpuStats map[string]*GpuUsage
@@ -249,6 +256,7 @@ func NewContainer(id ContainerID, cg *cgroup.Cgroup, md *ContainerMetadata, pid 
 		connectionStats:          map[common.DestinationKey]*ConnectionStats{},
 		failedConnectionAttempts: map[common.HostPort]int64{},
 		lastConnectionAttempts:   map[common.HostPort]time.Time{},
+		lastMetricAttempts:       map[common.HostPort]time.Time{},
 		activeConnections:        map[ConnectionKey]*ActiveConnection{},
 		connectionsByPidFd:       map[PidFd]*ActiveConnection{},
 		replacedConnections:      map[pidFdTs]*ActiveConnection{},
@@ -849,13 +857,17 @@ func (c *Container) onConnectionOpen(pid uint32, fd uint64, src, dst, actualDst 
 	key := common.NewDestinationKey(dst, actualDst, c.registry.getDomain(dst.IP()))
 	c.lock.Lock()
 	defer c.lock.Unlock()
+	if h := key.FQDNHint(); h != "" && !c.dnsHostAllowed(h) {
+		key = key.WithoutFQDNHint()
+	}
+	mk := key.ForMetrics()
 	if failed {
-		c.failedConnectionAttempts[key.ForMetrics().Destination()]++
+		c.failedConnectionAttempts[mk.Destination()]++
 	} else {
-		stats := c.connectionStats[key.ForMetrics()]
+		stats := c.connectionStats[mk]
 		if stats == nil {
 			stats = &ConnectionStats{}
-			c.connectionStats[key.ForMetrics()] = stats
+			c.connectionStats[mk] = stats
 		}
 		stats.Count++
 		stats.TotalTime += duration
@@ -879,7 +891,31 @@ func (c *Container) onConnectionOpen(pid uint32, fd uint64, src, dst, actualDst 
 		c.connectionsByPidFd[k] = connection
 		c.replayPendingL7(pidFdTs{Pid: pid, Fd: fd, Ts: timestamp}, connection)
 	}
-	c.lastConnectionAttempts[key.Destination()] = time.Now()
+	c.recordAttempt(key, mk, time.Now())
+}
+
+// recordAttempt notes a connection attempt on the raw and on the label destination.
+// c.lock must be held.
+func (c *Container) recordAttempt(key, mk common.DestinationKey, now time.Time) {
+	if c.lastConnectionAttempts == nil {
+		c.lastConnectionAttempts = map[common.HostPort]time.Time{}
+	}
+	if c.lastMetricAttempts == nil {
+		c.lastMetricAttempts = map[common.HostPort]time.Time{}
+	}
+	c.lastConnectionAttempts[key.Destination()] = now
+	c.lastMetricAttempts[mk.Destination()] = now
+}
+
+// dnsHostAllowed reports whether host may label a merged public destination in mode fqdn:
+// this container resolved it itself and its DNS domain set has not overflowed, which bounds
+// the number of such series per container. c.lock must be held.
+func (c *Container) dnsHostAllowed(host string) bool {
+	if c.dnsOverflowLogged {
+		return false
+	}
+	_, ok := c.dnsHosts[host]
+	return ok
 }
 
 // lookupConnection returns the connection identified by pid, fd and the kernel connection
@@ -1002,7 +1038,8 @@ func (c *Container) onDNSRequest(r *l7.RequestData) map[netaddr.IP]*common.Domai
 			[]string{"request_type", "domain", "status"},
 		)
 	}
-	if m, _ := c.dnsStats.Requests.GetMetricWithLabelValues(t, c.dnsDomainLabel(fqdn), status); m != nil {
+	label := c.dnsDomainLabel(fqdn)
+	if m, _ := c.dnsStats.Requests.GetMetricWithLabelValues(t, label, status); m != nil {
 		m.Inc()
 	}
 	if r.Duration != 0 {
@@ -1013,9 +1050,29 @@ func (c *Container) onDNSRequest(r *l7.RequestData) map[netaddr.IP]*common.Domai
 		c.dnsStats.Latency.Observe(r.Duration.Seconds())
 	}
 	ip2fqdn := map[netaddr.IP]*common.Domain{}
-	if fqdn != "" {
-		d := common.NewDomain(fqdn, ips)
-		for _, ip := range ips {
+	// The names come from the network: never keep one that is not a plain hostname (it ends
+	// up in label values, where invalid UTF-8 panics at scrape and ':' breaks "host:port").
+	if !common.IsValidHostname(fqdn) {
+		return ip2fqdn
+	}
+	host := strings.ToLower(fqdn)
+	if label == fqdn {
+		if c.dnsHosts == nil {
+			c.dnsHosts = map[string]struct{}{}
+		}
+		c.dnsHosts[host] = struct{}{}
+	}
+	// Sinkholes answer 0.0.0.0 (or ::) for blocked names; naming every unspecified
+	// destination after one blocked domain would be wrong.
+	var valid []netaddr.IP
+	for _, ip := range ips {
+		if !ip.IsUnspecified() {
+			valid = append(valid, ip)
+		}
+	}
+	if len(valid) > 0 {
+		d := common.NewDomain(host, valid)
+		for _, ip := range valid {
 			ip2fqdn[ip] = d
 		}
 	}
@@ -1411,6 +1468,34 @@ func (c *Container) getProxiedListens() map[string]map[netaddr.IPPort]struct{} {
 	return res
 }
 
+// pingCandidates returns the IPs whose latency is measured.
+func (c *Container) pingCandidates() map[netaddr.IP]struct{} {
+	ips := map[netaddr.IP]struct{}{}
+	// Merged public destinations are not pinged: they have no series to carry the latency.
+	for d := range c.connectionStats {
+		if ip := d.ActualDestination().IP(); !ip.IsZero() {
+			ips[ip] = struct{}{}
+		}
+	}
+	// With L7_ACTUAL_DESTINATION=drop the stats keys carry no actual destination,
+	// so take the upstream IPs from the live connections instead.
+	for _, conn := range c.activeConnections {
+		if conn.DestinationKey.IsMerged() {
+			continue
+		}
+		if ip := conn.DestinationKey.ActualDestination().IP(); !ip.IsZero() {
+			ips[ip] = struct{}{}
+		}
+	}
+	for dst := range c.failedConnectionAttempts {
+		// A merged failed destination is the aggregate token (0.0.0.0) or a hostname.
+		if ip := dst.IP(); !ip.IsZero() && !(common.PublicDestinationMode != common.PublicDestinationIP && ip.IsUnspecified()) {
+			ips[ip] = struct{}{}
+		}
+	}
+	return ips
+}
+
 func (c *Container) ping() map[netaddr.IP]float64 {
 	netNs := netns.None()
 	for pid := range c.processes {
@@ -1433,24 +1518,7 @@ func (c *Container) ping() map[netaddr.IP]float64 {
 		return nil
 	}
 
-	ips := map[netaddr.IP]struct{}{}
-	for d := range c.connectionStats {
-		if ip := d.ActualDestination().IP(); !ip.IsZero() && !common.IsPublicDestinationAggregated(ip) {
-			ips[ip] = struct{}{}
-		}
-	}
-	// With L7_ACTUAL_DESTINATION=drop the stats keys carry no actual destination,
-	// so take the upstream IPs from the live connections instead.
-	for _, conn := range c.activeConnections {
-		if ip := conn.DestinationKey.ActualDestination().IP(); !ip.IsZero() && !common.IsPublicDestinationAggregated(ip) {
-			ips[ip] = struct{}{}
-		}
-	}
-	for dst := range c.failedConnectionAttempts {
-		if ip := dst.IP(); !ip.IsZero() && !common.IsPublicDestinationAggregated(ip) {
-			ips[dst.IP()] = struct{}{}
-		}
-	}
+	ips := c.pingCandidates()
 	if len(ips) == 0 {
 		return nil
 	}
@@ -1569,6 +1637,7 @@ func (c *Container) gc(now time.Time) {
 	c.revalidateListens(now, listens)
 
 	establishedDst := map[common.HostPort]struct{}{}
+	establishedMetricDst := map[common.HostPort]struct{}{}
 	for k, conn := range c.activeConnections {
 		pidFd := PidFd{Pid: conn.Pid, Fd: conn.Fd}
 		if _, ok := established[k]; !ok {
@@ -1579,6 +1648,7 @@ func (c *Container) gc(now time.Time) {
 			continue
 		} else {
 			establishedDst[conn.DestinationKey.Destination()] = struct{}{}
+			establishedMetricDst[conn.DestinationKey.ForMetrics().Destination()] = struct{}{}
 		}
 		if !conn.Closed.IsZero() && now.Sub(conn.Closed) > gcInterval {
 			delete(c.activeConnections, k)
@@ -1598,6 +1668,14 @@ func (c *Container) gc(now time.Time) {
 		_, active := establishedDst[dst]
 		if !active && !at.IsZero() && now.Sub(at) > gcInterval {
 			delete(c.lastConnectionAttempts, dst)
+		}
+	}
+	// Series are keyed by the label destination, which several raw destinations can feed:
+	// they expire only when none of them has had an attempt or a connection for gcInterval.
+	for dst, at := range c.lastMetricAttempts {
+		_, active := establishedMetricDst[dst]
+		if !active && !at.IsZero() && now.Sub(at) > gcInterval {
+			delete(c.lastMetricAttempts, dst)
 			delete(c.failedConnectionAttempts, dst)
 			for d := range c.connectionStats {
 				if d.Destination() == dst {

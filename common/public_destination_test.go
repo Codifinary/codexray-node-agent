@@ -87,8 +87,51 @@ func TestForMetricsPublicDestination(t *testing.T) {
 	k = NewDestinationKey(ip, ip, &Domain{FQDN: "sqs.us-east-1.amazonaws.com", SpecifyIP: true})
 	assert.Equal(t, k, k.ForMetrics(), "default mode must not change the key")
 
-	assert.False(t, IsPublicDestinationAggregated(ip.IP()))
+	assert.False(t, k.IsMerged())
 	PublicDestinationMode = PublicDestinationAggregate
-	assert.True(t, IsPublicDestinationAggregated(ip.IP()))
-	assert.False(t, IsPublicDestinationAggregated(netaddr.MustParseIP("10.0.0.1")))
+	assert.True(t, k.IsMerged())
+	priv := netaddr.MustParseIPPort("10.0.0.1:443")
+	assert.False(t, NewDestinationKey(priv, priv, nil).IsMerged())
+	// The raw key keeps its destination also when DropActualDestination removes the actual one.
+	DropActualDestination = true
+	PublicDestinationMode = PublicDestinationIP
+	assert.False(t, k.IsMerged())
+}
+
+func TestSetPublicDestinationExemptDoesNotAliasOrKeepOld(t *testing.T) {
+	prev := publicDestinationExempt
+	defer func() { publicDestinationExempt = prev }()
+	in := []netaddr.IPPrefix{netaddr.MustParseIPPrefix("52.1.2.0/24")}
+	SetPublicDestinationExempt(in)
+	old := publicDestinationExempt
+	SetPublicDestinationExempt([]netaddr.IPPrefix{netaddr.MustParseIPPrefix("9.9.9.0/24")})
+	assert.Equal(t, "52.1.2.0/24", old[0].String(), "earlier slice must not be overwritten")
+	SetPublicDestinationExempt(nil)
+	assert.Empty(t, publicDestinationExempt)
+}
+
+func TestNotPublicRanges(t *testing.T) {
+	for _, ip := range []string{"198.18.0.1", "198.19.255.255", "0.1.2.3", "0.0.0.0", "::", "100.64.1.1", "fd00::1", "127.0.0.1", "10.1.1.1"} {
+		assert.False(t, isPublicNonExempt(netaddr.MustParseIP(ip), nil), ip)
+	}
+	for _, ip := range []string{"198.17.255.255", "198.20.0.0", "3.5.6.7", "2600:1f18::1"} {
+		assert.True(t, isPublicNonExempt(netaddr.MustParseIP(ip), nil), ip)
+	}
+	// Not merged, so private-like benchmark ranges keep their IP labels.
+	k := DestinationKey{destination: HostPortFromIPPort(netaddr.MustParseIPPort("198.18.0.5:443"))}
+	assert.Equal(t, k, k.mapPublic(PublicDestinationAggregate, nil))
+}
+
+func TestIsValidHostname(t *testing.T) {
+	for _, s := range []string{"s3.amazonaws.com", "IP.ec2.internal", "a_b-c.d9", "x"} {
+		assert.True(t, IsValidHostname(s), s)
+	}
+	long := make([]byte, 254)
+	for i := range long {
+		long[i] = 'a'
+	}
+	for _, s := range []string{"", "a:b", "bad\xff.com", "sp ace", "ünï.com", "a/b", string(long)} {
+		assert.False(t, IsValidHostname(s), s)
+	}
+	assert.True(t, IsValidHostname(string(long[:253])))
 }
