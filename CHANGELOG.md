@@ -4,6 +4,19 @@ All notable changes to the Codexray Node Agent are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **`--public-destination-mode` / `PUBLIC_DESTINATION_MODE` (`ip` | `fqdn` | `aggregate`).**
+  Bounds the cardinality of connections to public IPs that rotate (AWS S3/SQS endpoints).
+  Default `ip` is unchanged. In `fqdn` and `aggregate` the `destination` label of
+  `container_net_tcp_*`, `container_net_connections_failed_total` and the L7 request/latency
+  series of a public IP outside the explicit `--track-public-network` prefixes becomes
+  `<fqdn>:<port>` (fqdn mode, name known) or `0.0.0.0:<port>`, and `actual_destination` is
+  empty. Counters and `container_net_tcp_active_connections` are summed across the merged IPs.
+  Merged public IPs are no longer pinged, so they have no `container_net_latency_seconds`.
+  Private ranges are never changed.
+
 ## [1.7.3] — 2026-12-13
 
 ### Fixed

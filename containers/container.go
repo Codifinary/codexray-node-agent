@@ -850,7 +850,7 @@ func (c *Container) onConnectionOpen(pid uint32, fd uint64, src, dst, actualDst 
 	c.lock.Lock()
 	defer c.lock.Unlock()
 	if failed {
-		c.failedConnectionAttempts[key.Destination()]++
+		c.failedConnectionAttempts[key.ForMetrics().Destination()]++
 	} else {
 		stats := c.connectionStats[key.ForMetrics()]
 		if stats == nil {
@@ -1435,19 +1435,19 @@ func (c *Container) ping() map[netaddr.IP]float64 {
 
 	ips := map[netaddr.IP]struct{}{}
 	for d := range c.connectionStats {
-		if ip := d.ActualDestination().IP(); !ip.IsZero() {
+		if ip := d.ActualDestination().IP(); !ip.IsZero() && !common.IsPublicDestinationAggregated(ip) {
 			ips[ip] = struct{}{}
 		}
 	}
 	// With L7_ACTUAL_DESTINATION=drop the stats keys carry no actual destination,
 	// so take the upstream IPs from the live connections instead.
 	for _, conn := range c.activeConnections {
-		if ip := conn.DestinationKey.ActualDestination().IP(); !ip.IsZero() {
+		if ip := conn.DestinationKey.ActualDestination().IP(); !ip.IsZero() && !common.IsPublicDestinationAggregated(ip) {
 			ips[ip] = struct{}{}
 		}
 	}
 	for dst := range c.failedConnectionAttempts {
-		if ip := dst.IP(); !ip.IsZero() {
+		if ip := dst.IP(); !ip.IsZero() && !common.IsPublicDestinationAggregated(ip) {
 			ips[dst.IP()] = struct{}{}
 		}
 	}

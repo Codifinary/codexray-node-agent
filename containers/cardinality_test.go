@@ -137,3 +137,51 @@ func TestMinContainerAgeNoLock(t *testing.T) {
 	assert.Equal(t, c.youngerThanMinAge(now), c.youngerThanMinAgeNoLock(now))
 	assert.True(t, c.youngerThanMinAgeNoLock(now))
 }
+
+// Several rotating public IPs merge into one series per port; counters are sums that never
+// decrease, also when connections close and reopen on new IPs, and the gauge is the sum.
+func TestPublicDestinationAggregateCounters(t *testing.T) {
+	prev := common.PublicDestinationMode
+	defer func() { common.PublicDestinationMode = prev }()
+	common.PublicDestinationMode = common.PublicDestinationAggregate
+
+	c := &Container{connectionStats: map[common.DestinationKey]*ConnectionStats{}}
+	newConn := func(ip string) *ActiveConnection {
+		p := netaddr.MustParseIPPort(ip + ":443")
+		return &ActiveConnection{DestinationKey: common.NewDestinationKey(p, p, nil)}
+	}
+	a, b := newConn("3.5.6.7"), newConn("52.9.9.9")
+	total := func() (sent uint64, series int) {
+		for _, s := range c.connectionStats {
+			sent += s.BytesSent
+		}
+		return sent, len(c.connectionStats)
+	}
+
+	var last uint64
+	step := func(ac *ActiveConnection, sent uint64) {
+		c.updateConnectionTrafficStats(ac, sent, 0)
+		got, series := total()
+		assert.Equal(t, 1, series)
+		assert.GreaterOrEqual(t, got, last, "merged counter must not decrease")
+		last = got
+	}
+	step(a, 100)
+	step(b, 50)
+	step(a, 300)
+	// a closes, the same pid/fd reconnects to a new IP and starts from zero again.
+	n := newConn("18.1.1.1")
+	step(n, 10)
+	step(b, 70)
+	assert.Equal(t, uint64(300+70+10), last)
+
+	conns := map[common.DestinationKey]int{}
+	for _, ac := range []*ActiveConnection{a, b, n} {
+		conns[ac.DestinationKey.ForMetrics()]++
+	}
+	assert.Len(t, conns, 1)
+	for k, v := range conns {
+		assert.Equal(t, "0.0.0.0:443", k.DestinationLabelValue())
+		assert.Equal(t, 3, v)
+	}
+}

@@ -28,6 +28,7 @@ var (
 
 func init() {
 	klog.Infoln("whitelisted public IPs:", *flags.ExternalNetworksWhitelist)
+	var explicit []netaddr.IPPrefix
 	for _, prefix := range *flags.ExternalNetworksWhitelist {
 		if prefix == "" {
 			continue
@@ -37,6 +38,14 @@ func init() {
 			klog.Exitf("invalid network %s: %s", prefix, err)
 		}
 		ConnectionFilter.WhitelistPrefix(p)
+		explicit = append(explicit, p)
+	}
+	SetPublicDestinationExempt(explicit)
+	if v := flags.PublicDestinationMode; v != nil {
+		PublicDestinationMode = *v
+		if *v != PublicDestinationIP {
+			klog.Infoln("public-destination-mode:", *v, "(public destinations outside explicit --track-public-network prefixes:", explicit, "are merged)")
+		}
 	}
 	if r := flags.EphemeralPortRange; r != nil && *r != "" {
 		klog.Infoln("ephemeral-port-range:", *r)
@@ -199,6 +208,9 @@ func (hp HostPort) Host() string {
 type DestinationKey struct {
 	destination       HostPort
 	actualDestination HostPort
+	// fqdn is the domain the container resolved for destination. Set only with
+	// --public-destination-mode=fqdn and consumed by ForMetrics.
+	fqdn string
 }
 
 func (dk DestinationKey) Destination() HostPort {
@@ -260,10 +272,14 @@ func NewDestinationKey(dst, actualDst netaddr.IPPort, domain *Domain) Destinatio
 			destination: HostPortWithEmptyIP(domain.FQDN, dst.Port()),
 		}
 	}
-	return DestinationKey{
+	dk := DestinationKey{
 		destination:       HostPortFromIPPort(dst),
 		actualDestination: HostPortFromIPPort(actualDst),
 	}
+	if domain != nil && PublicDestinationMode == PublicDestinationFQDN {
+		dk.fqdn = domain.FQDN
+	}
+	return dk
 }
 
 func NormalizeFQDN(fqdn string, requestType string) string {
