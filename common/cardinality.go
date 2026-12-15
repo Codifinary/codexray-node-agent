@@ -63,7 +63,11 @@ func ParseLatencyBuckets(s string) ([]float64, error) {
 
 // ForMetrics returns the key used to aggregate metrics. With DropActualDestination
 // it removes the actual destination so that all backends of a Service share one series.
+// With --public-destination-mode other than ip, public destinations are first merged into
+// an FQDN or per-port aggregate key.
 func (dk DestinationKey) ForMetrics() DestinationKey {
+	dk = dk.mapPublic(PublicDestinationMode, publicDestinationExempt)
+	dk.fqdn = ""
 	if DropActualDestination {
 		return DestinationKey{destination: dk.destination}
 	}

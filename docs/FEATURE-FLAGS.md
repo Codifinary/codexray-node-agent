@@ -84,6 +84,7 @@ before parsing).
 | Setting | Default | Purpose |
 |---|---|---|
 | `L7_ACTUAL_DESTINATION` | `keep` | `keep` labels network/L7 series with the destination and the actual backend (pod IP). Keep it: the CodeXray dependency graph and network connectivity are built from these IPs. `drop` aggregates by destination only |
+| `PUBLIC_DESTINATION_MODE` | `ip` | `ip` keeps one series set per public destination IP:port (rotating AWS endpoint IPs for S3/SQS create new series continuously). `fqdn` labels a public IP with the FQDN the container resolved for it, else merges it as `aggregate`. `aggregate` merges all public IPs into one `0.0.0.0:<port>` series set per port, which the backend shows as the port's external service (443 as http). Counters and active connections are summed. Private IPs and prefixes listed explicitly in `TRACK_PUBLIC_NETWORK` (not the `0.0.0.0/0` default) keep their IPs. Cost: no per-IP visibility, and no `container_net_latency_seconds` or `actual_destination` for merged public IPs |
 | `L7_LATENCY_BUCKETS` | empty (Prometheus default, 11 bounds) | Comma-separated bounds for L7 and DNS latency histograms, e.g. `0.01,0.05,0.1,0.5,1,5` (12 → 7 series per histogram). Invalid lists stop the agent at startup |
 | `DNS_MAX_DOMAINS_PER_CONTAINER` | `500` | Distinct DNS domains per container; extra domains are counted as `domain="overflow"` (one warning per container) |
 | `MIN_CONTAINER_AGE_APPLIES_TO` | `metrics` | `all` also drops logs and eBPF traces of containers younger than `MIN_CONTAINER_AGE` |
