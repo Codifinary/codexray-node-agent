@@ -16,6 +16,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   empty. Counters and `container_net_tcp_active_connections` are summed across the merged IPs.
   Merged public IPs are no longer pinged, so they have no `container_net_latency_seconds`.
   Private ranges are never changed.
+- **Visible in every mode, including the default `ip`:**
+  - DNS answers of `0.0.0.0` / `::` (sinkholes) are no longer kept in the IP->FQDN map, so
+    `ip_to_fqdn` no longer reports them.
+  - Names that are not plain hostnames (`[A-Za-z0-9._-]`, at most 253 characters) are no longer
+    kept in the IP->FQDN map. A name with invalid UTF-8 used to crash the agent at scrape.
+    The DNS request counter's `domain` label is unchanged.
+
+### Fixed
+- **Concurrent map access** between the registry's GC loop and a container's own GC on
+  `lastConnectionAttempts`, which could crash the agent ("concurrent map iteration and map write").
 
 ## [1.7.3] — 2026-12-13
 

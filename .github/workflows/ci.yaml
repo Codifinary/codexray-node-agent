@@ -63,7 +63,7 @@ jobs:
 
       # Unit tests (containers needs Linux and the systemd headers installed above)
       - name: Test
-        run: go test ./common ./containers ./flags
+        run: go test -race ./common ./containers ./flags
 
       # Archive the built binary as an artifact
       - name: Archive production artifacts

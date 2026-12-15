@@ -908,13 +908,10 @@ func (c *Container) recordAttempt(key, mk common.DestinationKey, now time.Time) 
 }
 
 // dnsHostAllowed reports whether host may label a merged public destination in mode fqdn:
-// this container resolved it itself and its DNS domain set has not overflowed, which bounds
-// the number of such series per container. c.lock must be held.
+// this container resolved it itself. dnsHosts only holds names admitted to the container's
+// DNS domain set, so it is capped by DNS_MAX_DOMAINS_PER_CONTAINER. c.lock must be held.
 func (c *Container) dnsHostAllowed(host string) bool {
-	if c.dnsOverflowLogged {
-		return false
-	}
-	_, ok := c.dnsHosts[host]
+	_, ok := c.dnsHosts[strings.ToLower(host)]
 	return ok
 }
 
@@ -1055,12 +1052,13 @@ func (c *Container) onDNSRequest(r *l7.RequestData) map[netaddr.IP]*common.Domai
 	if !common.IsValidHostname(fqdn) {
 		return ip2fqdn
 	}
-	host := strings.ToLower(fqdn)
-	if label == fqdn {
+	// dnsHosts only serves mode fqdn; the name itself keeps its case, so ip_to_fqdn and
+	// hostname destinations are unchanged in mode ip.
+	if label == fqdn && common.PublicDestinationMode == common.PublicDestinationFQDN {
 		if c.dnsHosts == nil {
 			c.dnsHosts = map[string]struct{}{}
 		}
-		c.dnsHosts[host] = struct{}{}
+		c.dnsHosts[strings.ToLower(fqdn)] = struct{}{}
 	}
 	// Sinkholes answer 0.0.0.0 (or ::) for blocked names; naming every unspecified
 	// destination after one blocked domain would be wrong.
@@ -1071,7 +1069,7 @@ func (c *Container) onDNSRequest(r *l7.RequestData) map[netaddr.IP]*common.Domai
 		}
 	}
 	if len(valid) > 0 {
-		d := common.NewDomain(host, valid)
+		d := common.NewDomain(fqdn, valid)
 		for _, ip := range valid {
 			ip2fqdn[ip] = d
 		}

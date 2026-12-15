@@ -245,7 +245,7 @@ func TestOnDNSRequestSinkholeNotStored(t *testing.T) {
 	require.Len(t, m, 1)
 	d := m[netaddr.MustParseIP("3.5.6.7")]
 	require.NotNil(t, d)
-	assert.Equal(t, "mixed.example.com", d.FQDN, "stored lowercase")
+	assert.Equal(t, "Mixed.Example.com", d.FQDN, "mode ip keeps the name as resolved")
 	assert.True(t, d.SpecifyIP, "the unspecified answer does not make this a multi-IP domain")
 }
 
@@ -276,12 +276,13 @@ func TestFQDNHostMustBeInContainerDomains(t *testing.T) {
 	c.onDNSRequest(dnsAnswer(t, "s3.amazonaws.com", [4]byte{3, 5, 6, 7}))
 	assert.Equal(t, "s3.amazonaws.com:443", label())
 
-	// The set overflowed: no new hostnames as labels, not even known ones.
+	// The set overflowed: a new name is not admitted, but names already seen keep labelling
+	// their series (no traffic moving between series when the cap is reached).
 	prev := common.DNSMaxDomainsPerContainer
 	defer func() { common.DNSMaxDomainsPerContainer = prev }()
 	common.DNSMaxDomainsPerContainer = 1
 	c.onDNSRequest(dnsAnswer(t, "other.example.com", [4]byte{3, 5, 6, 8}))
 	assert.True(t, c.dnsOverflowLogged)
 	assert.NotContains(t, c.dnsHosts, "other.example.com")
-	assert.Equal(t, "0.0.0.0:443", label())
+	assert.Equal(t, "s3.amazonaws.com:443", label())
 }

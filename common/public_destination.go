@@ -4,6 +4,8 @@
 package common
 
 import (
+	"strings"
+
 	"inet.af/netaddr"
 )
 
@@ -112,7 +114,7 @@ func (dk DestinationKey) mapPublic(mode string, exempt []netaddr.IPPrefix) Desti
 		return dk
 	}
 	if mode == PublicDestinationFQDN && dk.fqdn != "" {
-		return DestinationKey{destination: HostPortWithEmptyIP(dk.fqdn, dst.Port())}
+		return DestinationKey{destination: HostPortWithEmptyIP(strings.ToLower(dk.fqdn), dst.Port())}
 	}
 	return DestinationKey{destination: HostPortFromIPPort(netaddr.IPPortFrom(PublicDestinationAggregateIP, dst.Port()))}
 }
