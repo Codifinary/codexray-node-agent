@@ -4,7 +4,7 @@ All notable changes to the Codexray Node Agent are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.7.4] — 2026-12-16
 
 ### Added
 - **`--public-destination-mode` / `PUBLIC_DESTINATION_MODE` (`ip` | `fqdn` | `aggregate`).**
@@ -26,6 +26,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Fixed
 - **Concurrent map access** between the registry's GC loop and a container's own GC on
   `lastConnectionAttempts`, which could crash the agent ("concurrent map iteration and map write").
+
+### Validated
+- DR (2026-12-15/16), real rotating AWS endpoints (S3, SQS, DynamoDB) from long-running pods:
+  `ip` mode identical to 1.7.3 (same destinations and service map); `fqdn`/`aggregate` cut the
+  generator's `container_net_tcp_*` series and eBPF edge rows by ~95%, connection counters
+  continuous across the switch. Traffic whose real backend is private (a public address NATed
+  to an internal proxy) keeps its per-IP series by design.
+- With L7 off (`EBPF_L7_METRICS_ENABLED`/`EBPF_L7_TRACES_ENABLED` false) the agent sees no DNS
+  answers, so `fqdn` falls back to the aggregate for every public destination: use
+  `PUBLIC_DESTINATION_MODE=aggregate` there.
 
 ## [1.7.3] — 2026-12-13
 
