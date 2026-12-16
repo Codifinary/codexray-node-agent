@@ -28,6 +28,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/vishvananda/netns"
 	"golang.org/x/exp/maps"
+	"golang.org/x/time/rate"
 	"inet.af/netaddr"
 	"k8s.io/klog/v2"
 )
@@ -46,7 +47,12 @@ type ContainerNetwork struct {
 }
 
 type ContainerMetadata struct {
-	name               string
+	name string
+	// runtimeID is the runtime's own container id (Docker's 64-hex id), imageID the local image id.
+	runtimeID          string
+	imageID            string
+	otelServiceName    string
+	otelServiceVersion string
 	labels             map[string]string
 	volumes            map[string]string
 	logPath            string
@@ -157,9 +163,11 @@ type Container struct {
 
 	processes map[uint32]*Process
 
-	startedAt time.Time
-	zombieAt  time.Time
-	restarts  int
+	startedAt      time.Time
+	firstStartedAt time.Time // not moved by restarts, so a crash-looping container stays old enough to report
+	countersStart  time.Time // when its cgroup counters started counting; never moved later, or it would read as a reset
+	zombieAt       time.Time
+	restarts       int
 
 	// Copies of the start time used for --min-container-age (startedAt, or the cgroup
 	// creation time) and of zombieAt, as UnixNano, so that callbacks running under other
@@ -224,6 +232,10 @@ type Container struct {
 	registry *Registry
 
 	lock sync.Mutex
+	// listenResyncCh asks the container goroutine to revalidate listens soon: a listen's owner exited.
+	listenResyncCh chan struct{}
+	// metadataRefreshInFlight: a re-inspection after a restart is running.
+	metadataRefreshInFlight bool
 
 	done      chan struct{}
 	closeOnce sync.Once
@@ -276,7 +288,8 @@ func NewContainer(id ContainerID, cg *cgroup.Cgroup, md *ContainerMetadata, pid 
 
 		registry: registry,
 
-		done: make(chan struct{}),
+		listenResyncCh: make(chan struct{}, 1),
+		done:           make(chan struct{}),
 	}
 	diag.ContainersActive.Inc()
 	c.lock.Lock()
@@ -287,12 +300,25 @@ func NewContainer(id ContainerID, cg *cgroup.Cgroup, md *ContainerMetadata, pid 
 	go func() {
 		ticker := time.NewTicker(gcInterval)
 		defer ticker.Stop()
+		pacer := listenResyncPacer{limiter: listenResyncLimiter}
+		var resync <-chan time.Time
 		for {
 			select {
 			case <-c.done:
 				return
 			case t := <-ticker.C:
 				c.gc(t)
+			case <-c.listenResyncCh:
+				if resync == nil {
+					resync = time.After(pacer.wait(time.Now()))
+				}
+			case t := <-resync:
+				if !pacer.admit(t) {
+					resync = time.After(listenResyncRetry)
+					continue
+				}
+				resync = nil
+				c.revalidateSockets(t, false)
 			}
 		}
 	}()
@@ -339,6 +365,19 @@ func (c *Container) Dead(now time.Time) bool {
 	return !c.zombieAt.IsZero() && now.Sub(c.zombieAt) > gcInterval
 }
 
+// youngerThanLocked reports whether the container ran for less than minAge (0 disables the check).
+func (c *Container) youngerThanLocked(minAge time.Duration, now time.Time) bool {
+	if minAge <= 0 {
+		return false
+	}
+	return youngerThan(c.ageStart(), c.zombieAt, now, minAge)
+}
+
+// reportsInfoLocked keeps a container whose last process exited from reading as running until gc.
+func (c *Container) reportsInfoLocked() bool {
+	return c.zombieAt.IsZero() && (c.metadata.image != "" || c.metadata.systemdTriggeredBy != "")
+}
+
 func (c *Container) Describe(ch chan<- *prometheus.Desc) {
 	// some fixed metric description is required here to register/unregister the collector correctly
 	ch <- prometheus.NewDesc("container", "", nil, nil)
@@ -347,10 +386,7 @@ func (c *Container) Describe(ch chan<- *prometheus.Desc) {
 // youngerThanMinAge reports whether the container is younger than --min-container-age.
 // Must be called with c.lock held.
 func (c *Container) youngerThanMinAge(now time.Time) bool {
-	if minContainerAge() <= 0 {
-		return false
-	}
-	return youngerThan(c.ageStart(), c.zombieAt, now, minContainerAge())
+	return c.youngerThanLocked(minContainerAge(), now)
 }
 
 // ageStart is the start time used for --min-container-age. It falls back to the cgroup mtime
@@ -359,7 +395,10 @@ func (c *Container) youngerThanMinAge(now time.Time) bool {
 // failed would be permanently filtered, dropping all of its metrics, not just for ~30s.
 // Must be called with c.lock held.
 func (c *Container) ageStart() time.Time {
-	started := c.startedAt
+	started := c.firstStartedAt // not moved by restarts, so a crash-looping container stays old enough to report
+	if started.IsZero() {
+		started = c.startedAt
+	}
 	if started.IsZero() && c.cgroup != nil {
 		started = c.cgroup.CreatedAt()
 	}
@@ -449,8 +488,8 @@ func (c *Container) Collect(ch chan<- prometheus.Metric) {
 		return
 	}
 
-	if c.metadata.image != "" || c.metadata.systemdTriggeredBy != "" {
-		ch <- gauge(metrics.ContainerInfo, 1, c.metadata.image, c.metadata.systemdTriggeredBy)
+	if c.reportsInfoLocked() {
+		ch <- containerInfoMetric(c.metadata)
 	}
 
 	ch <- counter(metrics.Restarts, float64(c.restarts))
@@ -480,18 +519,19 @@ func (c *Container) Collect(ch chan<- prometheus.Metric) {
 // collectResourceMetrics exports container CPU, memory, throttling, pressure, disk and GPU
 // usage (CONTAINER_RESOURCE_METRICS_ENABLED). Must be called with c.lock held.
 func (c *Container) collectResourceMetrics(ch chan<- prometheus.Metric) {
+	since := c.countersStartLocked()
 	if cpu := c.cgroup.CpuStat(); cpu != nil {
 		if cpu.LimitCores > 0 {
 			ch <- gauge(metrics.CPULimit, cpu.LimitCores)
 		}
-		ch <- counter(metrics.CPUUsage, cpu.UsageSeconds)
-		ch <- counter(metrics.ThrottledTime, cpu.ThrottledTimeSeconds)
+		ch <- counterSince(metrics.CPUUsage, cpu.UsageSeconds, since)
+		ch <- counterSince(metrics.ThrottledTime, cpu.ThrottledTimeSeconds, since)
 	}
 
 	if taskstatsClient != nil {
 		c.updateDelays()
-		ch <- counter(metrics.CPUDelay, float64(c.delays.cpu)/float64(time.Second))
-		ch <- counter(metrics.DiskDelay, float64(c.delays.disk)/float64(time.Second))
+		ch <- counterSince(metrics.CPUDelay, float64(c.delays.cpu)/float64(time.Second), since)
+		ch <- counterSince(metrics.DiskDelay, float64(c.delays.disk)/float64(time.Second), since)
 	}
 
 	if s := c.cgroup.MemoryStat(); s != nil {
@@ -503,12 +543,12 @@ func (c *Container) collectResourceMetrics(ch chan<- prometheus.Metric) {
 	}
 
 	if psi := c.cgroup.PSI(); psi != nil {
-		ch <- counter(metrics.PsiCPU, psi.CPUSecondsSome, "some")
-		ch <- counter(metrics.PsiCPU, psi.CPUSecondsFull, "full")
-		ch <- counter(metrics.PsiMemory, psi.MemorySecondsSome, "some")
-		ch <- counter(metrics.PsiMemory, psi.MemorySecondsFull, "full")
-		ch <- counter(metrics.PsiIO, psi.IOSecondsSome, "some")
-		ch <- counter(metrics.PsiIO, psi.IOSecondsFull, "full")
+		ch <- counterSince(metrics.PsiCPU, psi.CPUSecondsSome, since, "some")
+		ch <- counterSince(metrics.PsiCPU, psi.CPUSecondsFull, since, "full")
+		ch <- counterSince(metrics.PsiMemory, psi.MemorySecondsSome, since, "some")
+		ch <- counterSince(metrics.PsiMemory, psi.MemorySecondsFull, since, "full")
+		ch <- counterSince(metrics.PsiIO, psi.IOSecondsSome, since, "some")
+		ch <- counterSince(metrics.PsiIO, psi.IOSecondsFull, since, "full")
 	}
 
 	if disks, err := node.GetDisks(); err == nil {
@@ -681,44 +721,144 @@ func (c *Container) collectGpuUsage(ch chan<- prometheus.Metric) {
 func (c *Container) onProcessStart(pid uint32) *Process {
 	c.lock.Lock()
 	defer c.lock.Unlock()
-	defer c.publishAge() // runs before Unlock
-	stats, err := TaskstatsPID(pid)
-	if err != nil {
-		return nil
-	}
-	c.zombieAt = time.Time{}
-	// Already registered on demand by a connection event that was processed before this
-	// process-start event (see ensureProcess): same incarnation, nothing to do.
-	if old := c.processes[pid]; old != nil && old.StartedAt.Equal(stats.BeginTime) {
-		return nil
-	}
-	p := NewProcess(pid, stats, c.registry.tracer)
+	return c.startProcessLocked(pid, false)
+}
 
+// ensureProcess registers pid unless it already is, taking its start time from /proc when
+// taskstats can't read it: the event loop calls it for a listen's owner, which must be
+// registered for the listen to be reported.
+func (c *Container) ensureProcess(pid uint32) *Process {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	if c.processes[pid] != nil {
+		return nil
+	}
+	return c.startProcessLocked(pid, true)
+}
+
+// startProcessLocked registers pid and returns it, or nil when it is already registered
+// (a duplicate start event) or can't be read.
+func (c *Container) startProcessLocked(pid uint32, allowFallback bool) *Process {
+	defer c.publishAge() // runs before the caller's Unlock
+	startedAt, result, ok := processStartTime(pid, allowFallback)
+	if !ok {
+		agentMetrics.processRegistrations.WithLabelValues(result).Inc()
+		return nil
+	}
+	if old := c.processes[pid]; old != nil {
+		if d := old.StartedAt.Sub(startedAt); d > -sameProcessStartSlack && d < sameProcessStartSlack {
+			return nil
+		}
+		old.Close() // the pid was reused
+	}
+	p := newProcessFn(pid, startedAt, c.registry)
 	if p == nil {
 		return nil
 	}
-	// PID reuse within the same cgroup after a missed exit event: release the previous
-	// incarnation's uprobes and cancel its instrumentation instead of orphaning them.
-	if old := c.processes[pid]; old != nil {
-		old.Close()
-	}
+	c.zombieAt = time.Time{}
 	c.processes[pid] = p
-
-	if c.startedAt.IsZero() {
-		c.startedAt = stats.BeginTime
-	} else {
-		min := stats.BeginTime
-		for _, p := range c.processes {
-			if p.StartedAt.Before(min) {
-				min = p.StartedAt
-			}
-		}
-		if min.After(c.startedAt) {
-			c.restarts++
-			c.startedAt = min
-		}
+	agentMetrics.processRegistrations.WithLabelValues(result).Inc()
+	if c.updateStartedAtLocked(startedAt) {
+		c.scheduleMetadataRefreshLocked()
 	}
 	return p
+}
+
+// Restart re-inspections wait metadataRefreshDelay for the runtime to settle, at most
+// len(metadataRefreshSlots) of them at a time.
+var (
+	metadataRefreshDelay = 5 * time.Second
+	metadataRefreshSlots = make(chan struct{}, 4)
+)
+
+// scheduleMetadataRefreshLocked re-inspects a restarted Docker container in the background: a
+// restart can publish its ports on new host ports, which the metadata from its creation lacks.
+func (c *Container) scheduleMetadataRefreshLocked() {
+	if c.cgroup == nil || c.cgroup.ContainerType != cgroup.ContainerTypeDocker || c.cgroup.ContainerId == "" {
+		return
+	}
+	if c.metadataRefreshInFlight {
+		agentMetrics.dockerMetadataRefreshes.WithLabelValues(refreshSkipped).Inc()
+		return
+	}
+	c.metadataRefreshInFlight = true
+	go c.refreshMetadata(c.cgroup.Id, c.cgroup.ContainerId, metadataRefreshDelay, dockerdInspectFn)
+}
+
+func (c *Container) refreshMetadata(cgroupID, dockerID string, delay time.Duration,
+	inspect func(string) (*ContainerMetadata, error)) {
+	select {
+	case <-c.done:
+		return
+	case <-time.After(delay):
+	}
+	metadataRefreshSlots <- struct{}{}
+	md, err := inspect(dockerID)
+	<-metadataRefreshSlots
+
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	c.metadataRefreshInFlight = false
+	if err != nil {
+		agentMetrics.dockerMetadataRefreshes.WithLabelValues(refreshError).Inc()
+		klog.Warningf("failed to re-inspect restarted container %s: %s", c.id, err)
+		return
+	}
+	select {
+	case <-c.done:
+		return
+	default:
+	}
+	if c.cgroup.Id != cgroupID {
+		agentMetrics.dockerMetadataRefreshes.WithLabelValues(refreshSkipped).Inc()
+		return
+	}
+	// Only what a restart changes: swapping the whole metadata would restart the log tail.
+	c.metadata.hostListens = md.hostListens
+	c.metadata.networks = md.networks
+	agentMetrics.dockerMetadataRefreshes.WithLabelValues(refreshOK).Inc()
+}
+
+// sameProcessStartSlack is how far apart two start times of one pid may be and still be the
+// same process: taskstats and /proc round them differently. A pid reused within it in the same
+// container, its exit unseen, is taken for the old process; that is rare enough to accept.
+const sameProcessStartSlack = 2 * time.Second
+
+// processStartTime is when pid started, and the registration result it stands for.
+func processStartTime(pid uint32, allowFallback bool) (time.Time, string, bool) {
+	stats, err := taskstatsPIDFn(pid)
+	if err == nil {
+		return stats.BeginTime, registrationOK, true
+	}
+	if !allowFallback {
+		return time.Time{}, registrationTaskstatsFailed, false
+	}
+	startedAt, err := procStartTimeFn(pid)
+	if err != nil {
+		return time.Time{}, registrationGone, false
+	}
+	return startedAt, registrationTaskstatsFallback, true
+}
+
+// updateStartedAtLocked moves the container's start to its oldest process; a later oldest
+// process means the container restarted.
+func (c *Container) updateStartedAtLocked(begin time.Time) (restarted bool) {
+	if c.startedAt.IsZero() {
+		c.startedAt, c.firstStartedAt = begin, begin
+		return false
+	}
+	min := begin
+	for _, p := range c.processes {
+		if p.StartedAt.Before(min) {
+			min = p.StartedAt
+		}
+	}
+	if min.After(c.startedAt) {
+		c.restarts++
+		c.startedAt = min
+		return true
+	}
+	return false
 }
 
 func (c *Container) onProcessExit(pid uint32, oomKill bool) {
@@ -728,6 +868,9 @@ func (c *Container) onProcessExit(pid uint32, oomKill bool) {
 		p.Close()
 	}
 	delete(c.processes, pid)
+	if c.ownsOpenListenLocked(pid) {
+		c.requestListenResync()
+	}
 	if len(c.processes) == 0 {
 		c.zombieAt = time.Now()
 		c.publishAge()
@@ -736,6 +879,63 @@ func (c *Container) onProcessExit(pid uint32, oomKill bool) {
 	if oomKill {
 		c.oomKills++
 	}
+}
+
+// listenResyncDelay lets the processes a listen's owner leaves behind settle before the resync.
+var listenResyncDelay = 5 * time.Second
+
+// listenResyncMinInterval is the least time between two listen resyncs of one container. A
+// resync reads the container's sockets and its processes' fds, and neither a listen handed
+// over again and again nor a process that listens and exits in a loop may keep it rescanning.
+const listenResyncMinInterval = 30 * time.Second
+
+// listenResyncLimiter caps the listen resyncs of all containers together: a listen of an
+// unknown pid resyncs every container that just started a process. A resync it holds back is
+// tried again after listenResyncRetry, not dropped, as gc would only find its listen minutes later.
+var listenResyncLimiter = rate.NewLimiter(rate.Every(time.Second), 10)
+
+const listenResyncRetry = time.Second
+
+// listenResyncPacer spaces out the listen resyncs of one container; only its goroutine uses it.
+type listenResyncPacer struct {
+	limiter *rate.Limiter // node-wide
+	last    time.Time     // when the last resync ran
+}
+
+// wait is how long after now a resync asked for at now runs.
+func (p *listenResyncPacer) wait(now time.Time) time.Duration {
+	if d := p.last.Add(listenResyncMinInterval).Sub(now); d > listenResyncDelay {
+		return d
+	}
+	return listenResyncDelay
+}
+
+// admit reports whether a due resync may run at now under the node-wide limit, and notes when it ran.
+func (p *listenResyncPacer) admit(now time.Time) bool {
+	if !p.limiter.AllowN(now, 1) {
+		agentMetrics.listenResyncs.WithLabelValues(resyncThrottled).Inc()
+		return false
+	}
+	agentMetrics.listenResyncs.WithLabelValues(resyncRun).Inc()
+	p.last = now
+	return true
+}
+
+// requestListenResync asks the container goroutine to revalidate the listens soon; it never blocks.
+func (c *Container) requestListenResync() {
+	select {
+	case c.listenResyncCh <- struct{}{}:
+	default:
+	}
+}
+
+func (c *Container) ownsOpenListenLocked(pid uint32) bool {
+	for _, byPid := range c.listens {
+		if details := byPid[pid]; details != nil && details.ClosedAt.IsZero() {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *Container) onFileOpen(pid uint32, fd uint64, mnt uint64, log bool) {
@@ -1447,9 +1647,13 @@ func (c *Container) getProxiedListens() map[string]map[netaddr.IPPort]struct{} {
 			}
 		}
 	}
+	return expandProxiedListens(c.metadata.hostListens, hostIps)
+}
 
+// expandProxiedListens replaces each unspecified host address with the host's IPs of its family.
+func expandProxiedListens(hostListens map[string][]netaddr.IPPort, hostIps []netaddr.IP) map[string]map[netaddr.IPPort]struct{} {
 	res := map[string]map[netaddr.IPPort]struct{}{}
-	for proxy, addrs := range c.metadata.hostListens {
+	for proxy, addrs := range hostListens {
 		res[proxy] = map[netaddr.IPPort]struct{}{}
 		for _, addr := range addrs {
 			if addr.IP().IsUnspecified() {
@@ -1608,32 +1812,29 @@ func (c *Container) runLogParser(logPath string) {
 }
 
 func (c *Container) gc(now time.Time) {
+	c.revalidateSockets(now, true)
+}
+
+// revalidateSockets reconciles the listens with the kernel's sockets: gone ones close, and one
+// no registered process owns moves to the registered process holding its socket. gc also drops
+// the connections the scan no longer finds; a listen resync (after a listen's owner exited)
+// doesn't, so one another process keeps open is reported again within seconds.
+func (c *Container) revalidateSockets(now time.Time, gcConnections bool) {
 	c.lock.Lock()
-	defer c.lock.Unlock()
-
-	established := map[ConnectionKey]struct{}{}
-	listens := map[netaddr.IPPort]string{}
-	seenNamespaces := map[string]bool{}
-	for _, p := range c.processes {
-		if seenNamespaces[p.NetNsId()] {
-			continue
-		}
-		sockets, err := proc.GetSockets(p.Pid)
-		if err != nil {
-			continue
-		}
-		for _, s := range sockets {
-			if s.Listen {
-				listens[s.SAddr] = s.Inode
-			} else {
-				established[ConnectionKey{src: s.SAddr, dst: s.DAddr}] = struct{}{}
-			}
-		}
-		seenNamespaces[p.NetNsId()] = true
+	listens, established, complete := c.scanSocketsLocked()
+	var pending pendingListens
+	if complete {
+		pending = c.closeGoneListensLocked(now, listens)
 	}
+	if gcConnections {
+		c.gcConnectionsLocked(now, established)
+	}
+	c.lock.Unlock()
 
-	c.revalidateListens(now, listens)
+	c.attributeMissingListens(now, pending, readInodeOwners)
+}
 
+func (c *Container) gcConnectionsLocked(now time.Time, established map[ConnectionKey]struct{}) {
 	establishedDst := map[common.HostPort]struct{}{}
 	establishedMetricDst := map[common.HostPort]struct{}{}
 	for k, conn := range c.activeConnections {
@@ -1685,7 +1886,56 @@ func (c *Container) gc(now time.Time) {
 	}
 }
 
-func (c *Container) revalidateListens(now time.Time, actualListens map[netaddr.IPPort]string) {
+// scanSocketsLocked reads the kernel's TCP sockets of every network namespace the container's
+// processes are in; complete is false when a namespace could not be read, so its listens
+// must not be judged closed.
+func (c *Container) scanSocketsLocked() (map[netaddr.IPPort]string, map[ConnectionKey]struct{}, bool) {
+	listens := map[netaddr.IPPort]string{}
+	established := map[ConnectionKey]struct{}{}
+	seenNamespaces := map[string]bool{}
+	namespaces := map[string]bool{}
+	for _, p := range c.processes {
+		ns := p.NetNsId()
+		if ns != "" {
+			namespaces[ns] = true
+		}
+		if seenNamespaces[ns] {
+			continue
+		}
+		sockets, err := proc.GetSockets(p.Pid)
+		// A process that just exited reads as no sockets: another one of the namespace may still read it.
+		if err != nil || len(sockets) == 0 {
+			continue
+		}
+		for _, s := range sockets {
+			if s.Listen {
+				listens[s.SAddr] = s.Inode
+			} else {
+				established[ConnectionKey{src: s.SAddr, dst: s.DAddr}] = struct{}{}
+			}
+		}
+		seenNamespaces[ns] = true
+	}
+	for ns := range namespaces {
+		if !seenNamespaces[ns] {
+			return listens, established, false
+		}
+	}
+	return listens, established, true
+}
+
+// pendingListens are the listens a socket scan found that no registered process owns, and
+// the processes registered then, whose fds may hold them.
+type pendingListens struct {
+	missing   map[netaddr.IPPort]string // address -> socket inode
+	startedAt map[uint32]time.Time
+}
+
+// closeGoneListensLocked closes the listens actualListens lacks, ages out long-closed ones and
+// returns the listens it has that no registered process owns. It must run under the same hold
+// of c.lock as the scan that read actualListens: a listen opened after the scan would
+// otherwise be closed.
+func (c *Container) closeGoneListensLocked(now time.Time, actualListens map[netaddr.IPPort]string) pendingListens {
 	for addr, byPid := range c.listens {
 		if _, open := actualListens[addr]; open {
 			continue
@@ -1697,50 +1947,6 @@ func (c *Container) revalidateListens(now time.Time, actualListens map[netaddr.I
 			}
 		}
 	}
-
-	missingListens := map[netaddr.IPPort]string{}
-	for addr, inode := range actualListens {
-		byPids, found := c.listens[addr]
-		if !found {
-			missingListens[addr] = inode
-			continue
-		}
-		open := false
-		for _, details := range byPids {
-			if details.ClosedAt.IsZero() {
-				open = true
-				break
-			}
-		}
-		if !open {
-			missingListens[addr] = inode
-		}
-	}
-
-	if len(missingListens) > 0 {
-		inodeToPid := map[string]uint32{}
-		for pid := range c.processes {
-			fds, err := proc.ReadFds(pid)
-			if err != nil {
-				klog.Warningln(err)
-				continue
-			}
-			for _, fd := range fds {
-				if fd.SocketInode != "" {
-					inodeToPid[fd.SocketInode] = pid
-				}
-			}
-		}
-		for addr, inode := range missingListens {
-			pid, found := inodeToPid[inode]
-			if !found {
-				continue
-			}
-			klog.Warningln("missing listen found:", addr, pid)
-			c.onListenOpen(pid, addr, true)
-		}
-	}
-
 	for addr, pids := range c.listens {
 		for pid, details := range pids {
 			if !details.ClosedAt.IsZero() && now.Sub(details.ClosedAt) > gcInterval {
@@ -1751,6 +1957,115 @@ func (c *Container) revalidateListens(now time.Time, actualListens map[netaddr.I
 			delete(c.listens, addr)
 		}
 	}
+
+	missing := map[netaddr.IPPort]string{}
+	for addr, inode := range actualListens {
+		if owned, _ := c.listenOwnershipLocked(addr); !owned {
+			missing[addr] = inode
+		}
+	}
+	if len(missing) == 0 {
+		return pendingListens{}
+	}
+	startedAt := make(map[uint32]time.Time, len(c.processes))
+	for pid, p := range c.processes {
+		startedAt[pid] = p.StartedAt
+	}
+	return pendingListens{missing: missing, startedAt: startedAt}
+}
+
+// listenOwnershipLocked reports whether a registered process has an open entry of the listen
+// on addr and, if none has, whether an unregistered one has: the listen is then orphaned.
+func (c *Container) listenOwnershipLocked(addr netaddr.IPPort) (owned, orphaned bool) {
+	for pid, details := range c.listens[addr] {
+		if !details.ClosedAt.IsZero() {
+			continue
+		}
+		if c.processes[pid] != nil {
+			return true, false
+		}
+		orphaned = true
+	}
+	return false, orphaned
+}
+
+// attributeMissingListens gives each pending listen to the registered process holding its
+// socket. owners reads the processes' fds without c.lock: in a container with many fds that
+// takes long, and Collect and the registry's event loop wait on the lock. What changed
+// meanwhile is checked again under it.
+func (c *Container) attributeMissingListens(now time.Time, pending pendingListens,
+	owners func(startedAt map[uint32]time.Time) map[string]uint32) {
+	if len(pending.missing) == 0 {
+		return
+	}
+	inodeToPid := owners(pending.startedAt)
+
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	select {
+	case <-c.done: // removed while the fds were read
+		return
+	default:
+	}
+	for addr, inode := range pending.missing {
+		owned, orphaned := c.listenOwnershipLocked(addr)
+		if owned { // its listen event was handled while the fds were read
+			continue
+		}
+		pid, found := inodeToPid[inode]
+		if !found || c.processes[pid] == nil {
+			if orphaned {
+				agentMetrics.listensUnattributed.Inc()
+			}
+			continue
+		}
+		for owner := range c.listens[addr] {
+			if c.processes[owner] == nil {
+				delete(c.listens[addr], owner)
+			}
+		}
+		klog.Warningln("missing listen found:", addr, pid)
+		source := attributionGCMissing
+		if orphaned {
+			source = attributionGCRekey
+		}
+		agentMetrics.listenAttributions.WithLabelValues(source).Inc()
+		c.onListenOpen(pid, addr, true)
+	}
+}
+
+// readInodeOwners maps the socket inodes the given processes hold to one of them. It reads
+// /proc and takes no lock.
+func readInodeOwners(startedAt map[uint32]time.Time) map[string]uint32 {
+	fdsByPid := map[uint32][]proc.Fd{}
+	for pid := range startedAt {
+		fds, err := readFdsFn(pid)
+		if err != nil {
+			klog.Warningln(err)
+			continue
+		}
+		fdsByPid[pid] = fds
+	}
+	return pickInodeOwners(fdsByPid, startedAt)
+}
+
+// pickInodeOwners gives each socket inode to the earliest-started process holding it (the
+// lowest pid on a tie), so a pre-fork server's listens stay with its master.
+func pickInodeOwners(fdsByPid map[uint32][]proc.Fd, startedAt map[uint32]time.Time) map[string]uint32 {
+	res := map[string]uint32{}
+	for pid, fds := range fdsByPid {
+		for _, fd := range fds {
+			if fd.SocketInode == "" {
+				continue
+			}
+			current, taken := res[fd.SocketInode]
+			if !taken || startedAt[pid].Before(startedAt[current]) ||
+				startedAt[pid].Equal(startedAt[current]) && pid < current {
+				res[fd.SocketInode] = pid
+			}
+		}
+	}
+	return res
 }
 
 func (c *Container) attachTlsUprobes(tracer *ebpftracer.Tracer, pid uint32) {
@@ -1798,6 +2113,37 @@ func resolveFd(pid uint32, fd uint64) (mntId string, logPath string) {
 
 func counter(desc *prometheus.Desc, value float64, labelValues ...string) prometheus.Metric {
 	return prometheus.MustNewConstMetric(desc, prometheus.CounterValue, value, labelValues...)
+}
+
+// counterSince is a counter that started at since, so a first reading is spread over the time it covers; a
+// plain counter when since is unknown.
+func counterSince(desc *prometheus.Desc, value float64, since time.Time, labelValues ...string) prometheus.Metric {
+	if since.IsZero() {
+		return counter(desc, value, labelValues...)
+	}
+	return prometheus.MustNewConstMetricWithCreatedTimestamp(desc, prometheus.CounterValue, value, since, labelValues...)
+}
+
+// countersStartLocked is when the container's cgroup counters started: its cgroup's creation, or its first
+// process's start when earlier or the cgroup's is unknown.
+func (c *Container) countersStartLocked() time.Time {
+	if !c.countersStart.IsZero() {
+		return c.countersStart
+	}
+	c.countersStart = c.firstStartedAt
+	if c.cgroup == nil {
+		return c.countersStart
+	}
+	if created := c.cgroup.CreatedAt(); !created.IsZero() && (c.countersStart.IsZero() || created.Before(c.countersStart)) {
+		c.countersStart = created
+	}
+	return c.countersStart
+}
+
+// containerInfoMetric is container_info; its label values follow metrics.ContainerInfo's labels.
+func containerInfoMetric(md *ContainerMetadata) prometheus.Metric {
+	return gauge(metrics.ContainerInfo, 1, md.image, md.systemdTriggeredBy,
+		md.runtimeID, md.imageID, md.otelServiceName, md.otelServiceVersion)
 }
 
 func gauge(desc *prometheus.Desc, value float64, labelValues ...string) prometheus.Metric {

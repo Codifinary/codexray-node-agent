@@ -4,6 +4,27 @@ All notable changes to the Codexray Node Agent are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.0] — 2026-12-16
+
+Release 15-12-26: Deployments tab support (PR #71, with #64, #70 and #73) on top of 1.7.4 (`--public-destination-mode`, below). 1.8.0-rc.1 (pre-prod, 14 Dec) without 1.7.4. Pairs with codexray-mainv2 2.42.6. No new flags or settings beyond 1.7.4's.
+
+### Added
+- **Version data for Docker containers:** `container_info` carries `container_runtime_id`, `image_id`, and the OTel service name and version from the container's environment, so plain Docker containers are cataloged per run.
+- **Counter start times:** cgroup counters carry the container's start as `__codexray_start_unix_milli__`, so the backend spreads a new container's first reading from its start instead of showing a spike.
+- **Span sampling weight:** with `TRACES_SAMPLING` below 1, kept eBPF spans carry `ot=th:` in their TraceState, so the backend counts the spans each one stands for. The rate is applied on the trace id. With adaptive sampling, error and slow spans are still always kept, with no threshold, since each stands only for itself.
+- **Diagnostics** for listens, process registrations and Docker port bindings.
+
+### Fixed
+- **Listens lost to missed process events:** a listen's owner is registered when its start event was missed (taking its start time from `/proc` when taskstats can't read it); a listen moves to the live process holding its socket; listens whose event outlived their process are resynced, spaced out per container and node-wide.
+- **Docker port bindings:** IPv6 and all-interface bindings are parsed, and a restarted container's bindings are re-read.
+- **`container_info` stops at the last process exit**, so a stopped container no longer reads as running until gc.
+- **A crash-looping container stays old enough to report:** `--min-container-age` counts from its first start, not its last restart.
+- OTel service labels are kept valid UTF-8 and short.
+
+### Notes
+- Merging 1.7.3 into this work overlapped in process registration, the profiler handoff and span sampling; both sides' behaviour is kept (see the #71 merge commit `32f5b62`).
+- Rollback: 1.7.4.
+
 ## [1.7.4] — 2026-12-16
 
 ### Added
