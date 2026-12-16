@@ -207,9 +207,12 @@ func (r *Registry) handleEvents(ch <-chan ebpftracer.Event) {
 			r.capped.prune(now.Add(-2 * gcInterval))
 			activeIPs := map[netaddr.IP]struct{}{}
 			for id, c := range r.containersById {
+				// c.gc deletes from this map under c.lock on the container's own goroutine.
+				c.lock.Lock()
 				for dst := range c.lastConnectionAttempts {
 					activeIPs[dst.IP()] = struct{}{}
 				}
+				c.lock.Unlock()
 				if !c.Dead(now) {
 					continue
 				}
