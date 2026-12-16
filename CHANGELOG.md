@@ -4,9 +4,9 @@ All notable changes to the Codexray Node Agent are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.8.0-rc.1] — 2026-12-14
+## [1.8.0] — 2026-12-16
 
-Deployments tab support (PR #71, with #64, #70 and #73), on top of 1.7.3 (#74). Built for pre-prod; not yet released through the release workflow. Pairs with codexray-mainv2 2.42.4. No new flags or settings.
+Release 15-12-26: Deployments tab support (PR #71, with #64, #70 and #73) on top of 1.7.4 (`--public-destination-mode`, below). 1.8.0-rc.1 (pre-prod, 14 Dec) without 1.7.4. Pairs with codexray-mainv2 2.42.6. No new flags or settings beyond 1.7.4's.
 
 ### Added
 - **Version data for Docker containers:** `container_info` carries `container_runtime_id`, `image_id`, and the OTel service name and version from the container's environment, so plain Docker containers are cataloged per run.
@@ -23,7 +23,40 @@ Deployments tab support (PR #71, with #64, #70 and #73), on top of 1.7.3 (#74). 
 
 ### Notes
 - Merging 1.7.3 into this work overlapped in process registration, the profiler handoff and span sampling; both sides' behaviour is kept (see the #71 merge commit `32f5b62`).
-- Rollback: 1.7.3.
+- Rollback: 1.7.4.
+
+## [1.7.4] — 2026-12-16
+
+### Added
+- **`--public-destination-mode` / `PUBLIC_DESTINATION_MODE` (`ip` | `fqdn` | `aggregate`).**
+  Bounds the cardinality of connections to public IPs that rotate (AWS S3/SQS endpoints).
+  Default `ip` is unchanged. In `fqdn` and `aggregate` the `destination` label of
+  `container_net_tcp_*`, `container_net_tcp_failed_connects_total` and the L7 request/latency
+  series of a public IP outside the explicit `--track-public-network` prefixes becomes
+  `<fqdn>:<port>` (fqdn mode, name known) or `0.0.0.0:<port>`, and `actual_destination` is
+  empty. Counters and `container_net_tcp_active_connections` are summed across the merged IPs.
+  Merged public IPs are no longer pinged, so they have no `container_net_latency_seconds`.
+  Private ranges are never changed.
+- **Visible in every mode, including the default `ip`:**
+  - DNS answers of `0.0.0.0` / `::` (sinkholes) are no longer kept in the IP->FQDN map, so
+    `ip_to_fqdn` no longer reports them.
+  - Names that are not plain hostnames (`[A-Za-z0-9._-]`, at most 253 characters) are no longer
+    kept in the IP->FQDN map. A name with invalid UTF-8 used to crash the agent at scrape.
+    The DNS request counter's `domain` label is unchanged.
+
+### Fixed
+- **Concurrent map access** between the registry's GC loop and a container's own GC on
+  `lastConnectionAttempts`, which could crash the agent ("concurrent map iteration and map write").
+
+### Validated
+- DR (2026-12-15/16), real rotating AWS endpoints (S3, SQS, DynamoDB) from long-running pods:
+  `ip` mode identical to 1.7.3 (same destinations and service map); `fqdn`/`aggregate` cut the
+  generator's `container_net_tcp_*` series and eBPF edge rows by ~95%, connection counters
+  continuous across the switch. Traffic whose real backend is private (a public address NATed
+  to an internal proxy) keeps its per-IP series by design.
+- With L7 off (`EBPF_L7_METRICS_ENABLED`/`EBPF_L7_TRACES_ENABLED` false) the agent sees no DNS
+  answers, so `fqdn` falls back to the aggregate for every public destination: use
+  `PUBLIC_DESTINATION_MODE=aggregate` there.
 
 ## [1.7.3] — 2026-12-13
 
